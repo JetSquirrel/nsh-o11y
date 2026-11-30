@@ -13,7 +13,6 @@
  */
 import {
   Canvas,
-  Path2D,
   pixelRatio,
   Text,
   View,
@@ -36,8 +35,8 @@ import { fontOf, measureCached, renderOverlay, renderPlot, type Ctx2D } from "./
 import { formatTimeFull, type TimeZone, type Unit } from "./scale";
 import { TimeSeries, type SeriesStore } from "./store";
 import type { ChartSync } from "./sync";
-import { resolveTheme } from "./theme";
-import type { Annotation, AxisOptions, ChartColors, ChartTheme, CursorInfo, SeriesOptions, Threshold } from "./types";
+import type { Annotation, AxisOptions, ChartColors, CursorInfo, SeriesOptions, Threshold } from "./types";
+import { PATH, asCtx2D, createDoubleTap, createInputMode, useFrameScheduler, useTheme } from "./ui-utils";
 
 /** Data as plain arrays: times (ms) and one array of values per series. */
 export interface ArrayData {
@@ -97,8 +96,6 @@ export interface TimeSeriesChartProps {
 }
 
 const KEYS = ["left", "right", "shift+left", "shift+right", "plus", "shift+plus", "minus", "0", "escape", "backspace"] as const;
-const DOUBLE_CLICK_MS = 350;
-const PATH = (d: string) => new Path2D(d);
 
 function isStore(d: SeriesStore | ArrayData): d is SeriesStore {
   return typeof (d as SeriesStore).trace === "function";
@@ -106,53 +103,36 @@ function isStore(d: SeriesStore | ArrayData): d is SeriesStore {
 
 export function TimeSeriesChart(props: TimeSeriesChartProps) {
   const engine = new ChartEngine();
-  let raf: number | undefined;
-  let syncId = 0;
+  let activeSyncId = 0;
   let lastRange = "";
   let lastFollow = true;
-  let lastTap = 0;
+  let disposed = false;
+  let reportPending = false;
+  let readoutDirty = false;
   // The plot canvas: a press gives it the keyboard, as Tab would.
   let plotRef: ViewRef | undefined;
-  /** When the mouse last hovered: a drag without one is taken for a finger. */
-  let lastHover = 0;
-  let gesture: { mode: "pending" | "select" | "pan" | "pinch"; origin: number; start: number; last: number; distance: number } | null = null;
+  const inputMode = createInputMode();
+  const doubleTap = createDoubleTap();
+  let gesture: { mode: "pending" | "select" | "pan" | "pinch"; origin: number; originY: number; start: number; last: number; distance: number } | null = null;
 
-  // Bumped to draw each layer again.
-  const plotFrame = signal(0);
-  const overlayFrame = signal(0);
   // What the legend shows: the cursor's sample, or the last one.
   const readout = signal<CursorInfo | null>(null, { equals: () => false });
   const hidden = signal(0);
   /** The axis steps the legend's values were written with. */
   let readoutSteps: [number, number] = [NaN, NaN];
-  let plotDirty = true;
-  let overlayDirty = true;
 
-  const theme = computed<ChartTheme>(() => resolveTheme(props.colors, props.fontFamily, props.fontSize));
+  const theme = useTheme(props);
 
-  const loop = () => {
-    raf = undefined;
-    if (plotDirty) {
-      plotDirty = false;
-      overlayDirty = false;
-      plotFrame.update((n) => n + 1);
-    } else if (overlayDirty) {
-      overlayDirty = false;
-      overlayFrame.update((n) => n + 1);
+  const { plotFrame, overlayFrame, invalidatePlot: invalidate, invalidateOverlay } = useFrameScheduler(() => {
+    if (readoutDirty) {
+      readoutDirty = false;
+      if (engine.cursorIndex < 0) readout.set(engine.infoAt(-1));
     }
-  };
-  const wake = () => {
-    if (raf === undefined) raf = requestAnimationFrame(loop);
-  };
-  /** The data or the viewport changed: draw both layers on the next frame. */
-  const invalidate = () => {
-    plotDirty = true;
-    wake();
-  };
-  /** Only the cursor or the zoom box moved. */
-  const invalidateOverlay = () => {
-    overlayDirty = true;
-    wake();
+  });
+
+  const refreshReadout = () => {
+    readoutDirty = false;
+    readout.set(engine.cursorInfo() ?? engine.infoAt(-1));
   };
 
   /** After a zoom or pan: tell the sync, the controller and the app. */
@@ -161,7 +141,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     const key = range ? `${range[0]}|${range[1]}` : "follow";
     if (key === lastRange) return;
     lastRange = key;
-    if (props.sync) props.sync._setRange(range, syncId);
+    if (props.sync) props.sync._setRange(range, activeSyncId);
     props.onRangeChange?.(range);
   };
 
@@ -174,8 +154,19 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     lastFollow = engine.follow;
   };
 
+  /** Defers controller signal updates out of synchronous `<Canvas draw>` execution. */
+  const scheduleReport = () => {
+    if (reportPending || !props.controller) return;
+    reportPending = true;
+    Promise.resolve().then(() => {
+      reportPending = false;
+      if (!disposed) report();
+    });
+  };
+
   const cursorChanged = () => {
     const info = engine.cursorInfo();
+    readoutDirty = false;
     readout.set(info ?? engine.infoAt(-1));
     props.controller?._report({ cursor: info });
     props.onCursor?.(info);
@@ -193,12 +184,13 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     const st = store();
     untracked(() => {
       engine.setStore(st);
+      refreshReadout();
       invalidate();
     });
     const off = st.subscribe(() => {
+      // Coalesce live legend/a11y updates with the RAF draw loop.
+      if (engine.cursorIndex < 0) readoutDirty = true;
       invalidate();
-      // The readout follows the newest sample while the cursor is off the chart.
-      if (engine.cursorIndex < 0) readout.set(engine.infoAt(-1));
     });
     cleanup(off);
   });
@@ -208,7 +200,8 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     const palette = theme().palette;
     untracked(() => {
       engine.setSeries(series, palette);
-      readout.set(engine.cursorInfo() ?? engine.infoAt(-1));
+      hidden.update((n) => n + 1);
+      refreshReadout();
       invalidate();
     });
   });
@@ -227,16 +220,23 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       annotations: props.annotations ?? [],
       fontSize: props.fontSize ?? 11,
     });
-    untracked(invalidate);
+    untracked(() => {
+      refreshReadout();
+      invalidate();
+    });
   });
 
   effect(() => {
     const c = props.controller;
     if (!c) return;
+    lastFollow = !engine.follow;
     c._attach(engine, () => {
       invalidate();
       untracked(viewChanged);
-      untracked(() => hidden.update((n) => n + 1));
+      untracked(() => {
+        hidden.update((n) => n + 1);
+        refreshReadout();
+      });
     }, () => untracked(theme));
     cleanup(() => c._detach(engine));
   });
@@ -245,10 +245,11 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   effect(() => {
     const sync = props.sync;
     if (!sync) return;
-    syncId = sync._join();
+    const id = sync._join();
+    activeSyncId = id;
     effect(() => {
       const c = sync._cursor();
-      if (c.from === syncId) return;
+      if (c.from === id) return;
       untracked(() => {
         if (engine.setCursorTime(c.time)) cursorChanged();
         invalidateOverlay();
@@ -256,7 +257,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     });
     effect(() => {
       const r = sync._range();
-      if (r.from === syncId) return;
+      if (r.from === id) return;
       untracked(() => {
         if (r.range) engine.setXRange(r.range[0], r.range[1], false);
         else engine.reset();
@@ -264,11 +265,15 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         invalidate();
       });
     });
+    cleanup(() => {
+      if (sync._cursor().from === id) sync._setCursor(null, id);
+      if (activeSyncId === id) activeSyncId = 0;
+    });
   });
 
   cleanup(() => {
-    if (raf !== undefined) cancelAnimationFrame(raf);
-    raf = undefined;
+    disposed = true;
+    plotRef = undefined;
   });
 
   // ---- Input
@@ -278,7 +283,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     if (changed) {
       cursorChanged();
       const st = engine.store;
-      props.sync?._setCursor(engine.cursorIndex >= 0 && st ? st.x(engine.cursorIndex) : null, syncId);
+      props.sync?._setCursor(engine.cursorIndex >= 0 && st ? st.x(engine.cursorIndex) : null, activeSyncId);
     }
     if (changed || engine.selection) invalidateOverlay();
   };
@@ -286,7 +291,8 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   const onGrant = (e: GestureResponderEvent) => {
     plotRef?.focus();
     const origin = e.pageX - e.locationX;
-    gesture = { mode: "pending", origin, start: e.locationX, last: e.locationX, distance: 0 };
+    const originY = e.pageY - e.locationY;
+    gesture = { mode: "pending", origin, originY, start: e.locationX, last: e.locationX, distance: 0 };
     if (e.touches.length >= 2) startPinch(e);
     return true;
   };
@@ -310,15 +316,15 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       engine.zoomAt(d / g.distance, center);
       g.distance = d;
       g.last = center;
+      if (engine.cursorPx !== null) setCursor(engine.cursorPx);
       invalidate();
       viewChanged();
       return;
     }
     const x = e.pageX - g.origin;
     if (g.mode === "pending" && Math.abs(x - g.start) > 4) {
-      // A mouse drags a zoom box (or pans with dragMode "pan", or Shift held); a finger pans: it has
-      // no hover, so a pointer that has not hovered lately is taken for one.
-      const touch = Date.now() - lastHover > 1500;
+      // A mouse drags a zoom box (or pans with dragMode "pan", or Shift held); a finger pans.
+      const touch = inputMode.isTouch(e);
       const pan = touch || (props.dragMode ?? "zoom") === "pan" || !!e.modifiers?.shift;
       g.mode = pan ? "pan" : "select";
       if (g.mode === "select") engine.beginSelection(g.start);
@@ -329,6 +335,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       invalidateOverlay();
     } else if (g.mode === "pan") {
       engine.panBy(x - g.last);
+      if (engine.cursorPx !== null) setCursor(engine.cursorPx);
       invalidate();
       viewChanged();
     }
@@ -347,17 +354,16 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       return;
     }
     if (g.mode !== "pending") return;
-    // A tap: put the cursor there (touch has no hover); two quick ones go back to following.
-    const now = Date.now();
-    if (now - lastTap < DOUBLE_CLICK_MS) {
-      lastTap = 0;
+    const x = e.pageX - g.origin;
+    const y = e.pageY - g.originY;
+    // A tap: put the cursor there (touch has no hover); two quick nearby ones go back to following.
+    if (doubleTap.tap(x, y)) {
       engine.reset();
       invalidate();
       viewChanged();
       return;
     }
-    lastTap = now;
-    setCursor(e.pageX - g.origin);
+    setCursor(x);
   };
 
   const onTerminate = () => {
@@ -379,21 +385,22 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     } else {
       engine.zoomAt(Math.exp(-e.delta.y * 0.004), x);
     }
-    engine.setCursor(x);
+    setCursor(engine.inPlot(x, e.position.y) ? x : null);
     invalidate();
     viewChanged();
   };
 
   const onPinch = (e: PinchEvent) => {
     engine.zoomAt(1 + e.delta, e.position.x);
+    if (engine.cursorPx !== null) setCursor(engine.cursorPx);
     invalidate();
     viewChanged();
   };
 
   const onMouseMove = (e: MouseEvent) => {
-    lastHover = Date.now();
+    inputMode.onMouse();
     if (gesture) return;
-    setCursor(engine.inPlot(e.position.x, e.position.y) || engine.cursorPx !== null ? e.position.x : null);
+    setCursor(engine.inPlot(e.position.x, e.position.y) ? e.position.x : null);
   };
 
   const onMouseLeave = () => {
@@ -409,7 +416,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         engine.stepCursor((e.key === "ArrowLeft" ? -1 : 1) * (fast ? 10 : 1));
         cursorChanged();
         const st = engine.store;
-        props.sync?._setCursor(engine.cursorIndex >= 0 && st ? st.x(engine.cursorIndex) : null, syncId);
+        props.sync?._setCursor(engine.cursorIndex >= 0 && st ? st.x(engine.cursorIndex) : null, activeSyncId);
         invalidate();
         viewChanged();
         return;
@@ -471,8 +478,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
           draw={(cx, size) => {
             plotFrame();
             theme();
-            const t = prepare(cx as unknown as Ctx2D, size.width, size.height);
-            renderPlot(cx as unknown as Ctx2D, engine, t, PATH, pixelRatio());
+            const c = asCtx2D(cx);
+            const t = prepare(c, size.width, size.height);
+            renderPlot(c, engine, t, PATH, pixelRatio());
             untracked(() => {
               // The legend's values are as precise as their axis's ticks, which the layout just worked out. Made
               // before it (and before the options, so in the default unit), they stayed wrong until new data came
@@ -481,9 +489,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
                 readoutSteps = [engine.yStep, engine.y2Step];
                 readout.set(engine.cursorInfo() ?? engine.infoAt(-1));
               }
-              report();
-              // The overlay draws after the plot: it reads the layout the plot just made.
-              overlayFrame.update((n) => n + 1);
+              scheduleReport();
             });
           }}
         />
@@ -511,8 +517,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
           draw={(cx, size) => {
             overlayFrame();
             const t = untracked(theme);
-            if (engine.width !== size.width || engine.height !== size.height) prepare(cx as unknown as Ctx2D, size.width, size.height);
-            renderOverlay(cx as unknown as Ctx2D, engine, t);
+            const c = asCtx2D(cx);
+            if (engine.width !== size.width || engine.height !== size.height) prepare(c, size.width, size.height);
+            renderOverlay(c, engine, t);
           }}
         />
       </View>
@@ -538,6 +545,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
                   onPress={() => {
                     engine.toggle(i());
                     hidden.update((n) => n + 1);
+                    refreshReadout();
                     invalidate();
                   }}
                   style={{ flexDirection: "row", alignItems: "center", gap: 6, opacity: shown() ? 1 : 0.45 }}

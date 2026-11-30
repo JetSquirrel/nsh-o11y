@@ -216,7 +216,6 @@ describe("telemetry in QuickJS", () => {
   test("heatmap", async () => {
     const s = new HeatmapStore({ step: 1000, min: 5, max: 5000, buckets: 48, maxColumns: 3600 });
     const r = rng(4);
-    const vals = new Float64Array(200);
     // Values made ahead, so only the store's work is timed: a second of 200 observations at a time.
     const batches: Float64Array[] = [];
     for (let b = 0; b < 60; b++) {
@@ -234,7 +233,6 @@ describe("telemetry in QuickJS", () => {
     }
     row("HeatmapStore: add 1 h, 200 obs/s", "720,000 obs", addMs);
     row("HeatmapStore: add 1 s of 200 obs (live)", "", addMs / 3600);
-    void vals;
     const e = new HeatmapEngine();
     e.store = s;
     const cx = ctx(1000, 300);

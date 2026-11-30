@@ -6,8 +6,9 @@
  */
 import { drawTooltip, r1, RectBatch, type TooltipLine } from "./draw";
 import { fontOf, measureCached, type Ctx2D, type PathFactory } from "./render";
-import { formatTimeFull, formatValue, timeTicks, type Tick, type TimeZone, type Unit } from "./scale";
+import { formatTimeFull, formatValue, timeTicks, valueTicks as scaleValueTicks, type Tick, type TimeZone, type Unit } from "./scale";
 import type { ChartTheme } from "./types";
+import { ERROR_COLOR } from "./waterfall";
 
 export interface HeatmapOptions {
   /** Column width in ms. Default 1000. */
@@ -73,8 +74,9 @@ export class HeatmapStore {
     this.min = o.min ?? (this.scale === "log" ? 1 : 0);
     this.max = o.max ?? 10_000;
     this.buckets = Math.max(1, Math.round(o.buckets ?? 40));
-    this.maxColumns = o.maxColumns ?? Infinity;
+    this.maxColumns = o.maxColumns && o.maxColumns > 0 ? Math.floor(o.maxColumns) : Infinity;
     // A range that cannot be bucketed would make every value NaN (and the axis ticks loop): say so now.
+    if (!(this.step > 0) || !isFinite(this.step)) throw new RangeError(`HeatmapStore: step (${this.step}) must be positive and finite`);
     if (!(this.max > this.min) || !isFinite(this.max) || !isFinite(this.min)) throw new RangeError(`HeatmapStore: max (${this.max}) must be greater than min (${this.min})`);
     if (this.scale === "log" && !(this.min > 0)) throw new RangeError(`HeatmapStore: a log scale needs min > 0 (got ${this.min}); use scale: "linear" for a range from 0`);
     this.edges = new Float64Array(this.buckets + 1);
@@ -129,7 +131,7 @@ export class HeatmapStore {
     let lo = 0;
     let hi = this.cols.length;
     while (lo < hi) {
-      const m = (lo + hi) >> 1;
+      const m = (lo + hi) >>> 1;
       if (this.cols[m].time < t) lo = m + 1;
       else hi = m;
     }
@@ -138,6 +140,7 @@ export class HeatmapStore {
 
   /** Adds observations at time t: one value or many. */
   add(t: number, values: number | ArrayLike<number>) {
+    if (!isFinite(t)) return;
     const c = this.col(t);
     if (typeof values === "number") {
       if (values === values) {
@@ -160,6 +163,7 @@ export class HeatmapStore {
    * the one before.
    */
   addExemplar(ex: Exemplar, count = false) {
+    if (!isFinite(ex.time) || !isFinite(ex.value)) return;
     const c = this.col(ex.time);
     const b = this.bucketOf(ex.value);
     (c.exemplars ??= [])[b] = ex;
@@ -182,10 +186,13 @@ export class HeatmapStore {
 
   /** Adds pre-bucketed counts at time t, one per bucket of this store (a histogram metric's deltas). */
   addCounts(t: number, counts: ArrayLike<number>) {
+    if (!isFinite(t)) return;
     const c = this.col(t);
     for (let i = 0; i < Math.min(this.buckets, counts.length); i++) {
-      c.counts[i] += counts[i];
-      c.total += counts[i];
+      const v = counts[i];
+      if (!isFinite(v) || v <= 0) continue;
+      c.counts[i] += v;
+      c.total += v;
     }
     this.changed();
   }
@@ -197,13 +204,27 @@ export class HeatmapStore {
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
   }
 
   private changed() {
     if (this.cols.length > this.maxColumns * 1.1 || (this.maxColumns < 50 && this.cols.length > this.maxColumns)) this.cols.splice(0, this.cols.length - this.maxColumns);
     this.version++;
-    for (const fn of this.listeners) fn();
+    let firstErr: unknown;
+    let threw = false;
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch (e) {
+        if (!threw) {
+          threw = true;
+          firstErr = e;
+        }
+      }
+    }
+    if (threw) throw firstErr;
   }
 
   /** The q-quantile (0 to 1) of column i, interpolated inside its bucket in the store's scale; NaN when empty. */
@@ -345,9 +366,9 @@ export class HeatmapEngine {
     return best;
   }
 
-  exemplarLines(ex: Exemplar): TooltipLine[] {
+  exemplarLines(ex: Exemplar, errorColor = ERROR_COLOR): TooltipLine[] {
     const lines: TooltipLine[] = [
-      { text: `${formatValue(ex.value, this.unit)} · ${formatTimeFull(ex.time, 1, this.timeZone)}`, color: ex.error ? "#e34948" : undefined },
+      { text: `${formatValue(ex.value, this.unit)} · ${formatTimeFull(ex.time, 1, this.timeZone)}`, color: ex.error ? errorColor : undefined },
       { text: `trace ${ex.id.slice(0, 16)}`, muted: true },
     ];
     for (const k in ex.attributes ?? {}) lines.push({ text: `${k} ${String(ex.attributes![k])}`, muted: true });
@@ -371,10 +392,26 @@ export class HeatmapEngine {
     const left = Math.round(wy + 10);
     this.plot = { left, top: 4, width: Math.max(1, this.width - left - 4), height: Math.max(1, this.height - 4 - Math.round(this.fontSize * 1.9)) };
     this.xTicks = timeTicks(this.x0, this.x1, this.plot.width, 90, this.timeZone).ticks;
-    if (!s) return;
-    this.i0 = s.lower(this.x0 - s.step);
-    this.i1 = s.lower(this.x1);
-    this.cols = this.viewColumns(s);
+    if (!s) {
+      this.i0 = 0;
+      this.i1 = 0;
+      this.cols = [];
+      this.merge = 1;
+      this.maxCount = 0;
+      this.colorTable = null;
+      this.shown = [];
+      this.hover = null;
+      this.hoverExemplar = null;
+      return;
+    }
+    const cw = (s.step / (this.x1 - this.x0)) * this.plot.width;
+    const k = (this.merge = cw >= 2 ? 1 : Math.ceil(2 / cw));
+    const span = s.step * k;
+    const alignedStart = Math.floor(this.x0 / span) * span;
+    const alignedEnd = Math.ceil(this.x1 / span) * span;
+    this.i0 = s.lower(alignedStart);
+    this.i1 = s.lower(alignedEnd);
+    this.cols = this.viewColumns(s, k, span);
     let max = 0;
     for (const vc of this.cols) {
       const c = vc.counts;
@@ -407,9 +444,7 @@ export class HeatmapEngine {
    * (aligned to multiples of k steps, so a group keeps its members while the view moves) to at least 2
    * points each; the percentiles and the tooltip read the sums.
    */
-  private viewColumns(s: HeatmapStore): HeatmapViewColumn[] {
-    const cw = (s.step / (this.x1 - this.x0)) * this.plot.width;
-    const k = (this.merge = cw >= 2 ? 1 : Math.ceil(2 / cw));
+  private viewColumns(s: HeatmapStore, k: number, span: number): HeatmapViewColumn[] {
     const out: HeatmapViewColumn[] = [];
     if (k === 1) {
       for (let i = this.i0; i < this.i1; i++) {
@@ -418,7 +453,6 @@ export class HeatmapEngine {
       }
       return out;
     }
-    const span = s.step * k;
     let cur: HeatmapViewColumn | null = null;
     for (let i = this.i0; i < this.i1; i++) {
       const c = s.column(i);
@@ -440,13 +474,8 @@ export class HeatmapEngine {
     const h = Math.max(1, this.height - 30);
     const want = Math.max(2, Math.floor(h / 28));
     if (s.scale === "linear") {
-      const raw = (s.max - s.min) / want;
-      const p = Math.pow(10, Math.floor(Math.log10(raw)));
-      const step = [1, 2, 5, 10].map((m) => m * p).find((v) => v >= raw) ?? raw;
-      const out: number[] = [];
-      if (!(step > 0) || !isFinite(step)) return [s.min, s.max];
-      for (let v = Math.ceil(s.min / step) * step; v <= s.max + 1e-9 && out.length < 100; v += step) out.push(v);
-      return out;
+      const ticks = scaleValueTicks(s.min, s.max, h, 28);
+      return ticks.length ? ticks : [s.min, s.max];
     }
     const all: number[] = [];
     const e0 = Math.floor(Math.log10(s.min));
@@ -503,7 +532,7 @@ export class HeatmapEngine {
 
   colorOf(count: number) {
     const t = this.colorTable;
-    if (t && count < t.length && count === (count | 0)) return t[count];
+    if (t && count >= 0 && count < t.length && count === (count | 0)) return t[count];
     return this.colorFor(count);
   }
 
@@ -595,7 +624,8 @@ export function renderHeatmap(cx: Ctx2D, e: HeatmapEngine, theme: ChartTheme, pa
         if (ex.error) bad += d;
         else ok += d;
       }
-      for (const [d, color] of [[ok, theme.text], [bad, "#e34948"]] as const) {
+      const errColor = theme.error ?? ERROR_COLOR;
+      for (const [d, color] of [[ok, theme.text], [bad, errColor]] as const) {
         if (!d) continue;
         const p = path(d);
         cx.fillStyle = theme.surface;
@@ -642,8 +672,9 @@ export function renderHeatmapOverlay(cx: Ctx2D, e: HeatmapEngine, theme: ChartTh
   };
   const hx = e.hoverExemplar;
   if (hx) {
+    const errColor = theme.error ?? ERROR_COLOR;
     const { x, y } = e.exemplarPoint(hx);
-    cx.strokeStyle = hx.error ? "#e34948" : theme.text;
+    cx.strokeStyle = hx.error ? errColor : theme.text;
     cx.lineWidth = 2;
     cx.beginPath();
     cx.moveTo(r1(x), r1(y - 7));
@@ -652,7 +683,7 @@ export function renderHeatmapOverlay(cx: Ctx2D, e: HeatmapEngine, theme: ChartTh
     cx.lineTo(r1(x - 7), r1(y));
     cx.closePath();
     cx.stroke();
-    drawTooltip(cx, theme, e.exemplarLines(hx), e.pointer.x, e.pointer.y, e.width, e.height);
+    drawTooltip(cx, theme, e.exemplarLines(hx, errColor), e.pointer.x, e.pointer.y, e.width, e.height);
     return;
   }
   const h = e.hover;

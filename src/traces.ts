@@ -54,8 +54,9 @@ export class TraceModel {
   constructor(spans: readonly Span[]) {
     this.spans = spans;
     for (const s of spans) this.byId.set(s.spanId, s);
+    const unique = [...this.byId.values()];
     const roots: Span[] = [];
-    for (const s of spans) {
+    for (const s of unique) {
       const p = s.parentId !== undefined && s.parentId !== s.spanId ? this.byId.get(s.parentId) : undefined;
       if (!p) roots.push(s);
       else {
@@ -77,11 +78,14 @@ export class TraceModel {
       }
     };
     for (const r of roots) mark(r);
-    if (reached.size < spans.length) {
-      for (const s of spans.slice().sort((a, b) => a.start - b.start)) {
-        if (reached.has(s.spanId) || this.byId.get(s.spanId) !== s) continue;
-        const siblings = this.kids.get(s.parentId!);
-        if (siblings) siblings.splice(siblings.indexOf(s), 1);
+    if (reached.size < unique.length) {
+      for (const s of unique.slice().sort((a, b) => a.start - b.start)) {
+        if (reached.has(s.spanId)) continue;
+        const siblings = s.parentId !== undefined ? this.kids.get(s.parentId) : undefined;
+        if (siblings) {
+          const idx = siblings.indexOf(s);
+          if (idx >= 0) siblings.splice(idx, 1);
+        }
         this.cycles.push(s.spanId);
         this.cycleRoots.add(s.spanId);
         roots.push(s);
@@ -94,13 +98,13 @@ export class TraceModel {
     this.roots = roots;
     let start = Infinity;
     let end = -Infinity;
-    for (const s of spans) {
+    for (const s of unique) {
       if (s.start < start) start = s.start;
       if (s.start + s.duration > end) end = s.start + s.duration;
     }
-    this.start = spans.length ? start : 0;
-    this.end = spans.length ? end : 0;
-    const order = spans.slice().sort(byStart);
+    this.start = unique.length ? start : 0;
+    this.end = unique.length ? end : 0;
+    const order = unique.slice().sort(byStart);
     const seen = new Set<string>();
     this.services = [];
     for (const s of order) if (!seen.has(s.service)) {
@@ -155,7 +159,7 @@ export class TraceModel {
   }
 
   /** The rows of the waterfall, depth-first, skipping what is under a collapsed span. */
-  rows(collapsed: ReadonlySet<string> = new Set()): WaterfallRow[] {
+  rows(collapsed: ReadonlySet<string> = new Set()): readonly WaterfallRow[] {
     // Nothing folded (the waterfall at first, and its overview always): made once.
     if (collapsed.size === 0 && this.allRows) return this.allRows;
     const out = this.walk(collapsed);
@@ -163,7 +167,7 @@ export class TraceModel {
     return out;
   }
 
-  private allRows: WaterfallRow[] | null = null;
+  private allRows: readonly WaterfallRow[] | null = null;
 
   private walk(collapsed: ReadonlySet<string>): WaterfallRow[] {
     const out: WaterfallRow[] = [];
@@ -185,20 +189,27 @@ export class TraceModel {
    */
   criticalPath(): Set<string> {
     const out = new Set<string>();
-    const walk = (s: Span, until: number) => {
+    const root = this.roots.slice().sort((a, b) => b.duration - a.duration)[0];
+    if (!root) return out;
+    const stack: { s: Span; until: number }[] = [{ s: root, until: root.start + root.duration }];
+    while (stack.length) {
+      const { s, until } = stack.pop()!;
       out.add(s.spanId);
       let limit = Math.min(until, s.start + s.duration);
-      const kids = this.children(s).slice().sort((a, b) => b.start + b.duration - (a.start + a.duration));
+      const kids = this.children(s)
+        .slice()
+        .sort((a, b) => Math.min(limit, b.start + b.duration) - Math.min(limit, a.start + a.duration) || b.start - a.start);
+      const chosen: { s: Span; until: number }[] = [];
       for (const c of kids) {
-        const end = c.start + c.duration;
-        if (end <= limit + 1e-9 && end > s.start) {
-          walk(c, limit);
-          limit = c.start;
+        const end = Math.min(limit, c.start + c.duration);
+        if (end > s.start && c.start < limit && end > c.start) {
+          chosen.push({ s: c, until: limit });
+          limit = Math.min(limit, c.start);
+          if (limit <= s.start) break;
         }
       }
-    };
-    const root = this.roots.slice().sort((a, b) => b.duration - a.duration)[0];
-    if (root) walk(root, root.start + root.duration);
+      for (let i = chosen.length - 1; i >= 0; i--) stack.push(chosen[i]);
+    }
     return out;
   }
 }

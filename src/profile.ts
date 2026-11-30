@@ -28,27 +28,42 @@ export interface ProfileNode {
  * were sampled for different lengths of time.
  */
 export function diffProfiles(before: ProfileNode, after: ProfileNode): ProfileNode {
-  const copy = (a: ProfileNode | undefined, b: ProfileNode | undefined, parent: ProfileNode | null): ProfileNode => {
-    const n: ProfileNode = {
-      name: (a ?? b)!.name,
-      value: a?.value ?? 0,
-      self: a?.self ?? 0,
-      children: [],
-      parent,
-      depth: parent ? parent.depth + 1 : 0,
-      baseline: b?.value ?? 0,
-      baselineSelf: b?.self ?? 0,
-    };
-    const bKids = new Map<string, ProfileNode>();
-    for (const c of b?.children ?? []) bKids.set(c.name, c);
-    for (const c of a?.children ?? []) {
-      n.children.push(copy(c, bKids.get(c.name), n));
-      bKids.delete(c.name);
+  const make = (a: ProfileNode | undefined, b: ProfileNode | undefined, parent: ProfileNode | null): ProfileNode => ({
+    name: (a ?? b)!.name,
+    value: a?.value ?? 0,
+    self: a?.self ?? 0,
+    children: [],
+    parent,
+    depth: parent ? parent.depth + 1 : 0,
+    baseline: b?.value ?? 0,
+    baselineSelf: b?.self ?? 0,
+  });
+  const root = make(after, before, null);
+  const stack: { a: ProfileNode | undefined; b: ProfileNode | undefined; n: ProfileNode }[] = [{ a: after, b: before, n: root }];
+  while (stack.length) {
+    const { a, b, n } = stack.pop()!;
+    const bKids = new Map<string, { list: ProfileNode[]; next: number }>();
+    for (const c of b?.children ?? []) {
+      let entry = bKids.get(c.name);
+      if (!entry) bKids.set(c.name, (entry = { list: [], next: 0 }));
+      entry.list.push(c);
     }
-    for (const c of bKids.values()) n.children.push(copy(undefined, c, n));
-    return n;
-  };
-  const root = copy(after, before, null);
+    for (const c of a?.children ?? []) {
+      const entry = bKids.get(c.name);
+      const bc = entry && entry.next < entry.list.length ? entry.list[entry.next++] : undefined;
+      const child = make(c, bc, n);
+      n.children.push(child);
+      stack.push({ a: c, b: bc, n: child });
+    }
+    for (const entry of bKids.values()) {
+      for (let i = entry.next; i < entry.list.length; i++) {
+        const bc = entry.list[i];
+        const child = make(undefined, bc, n);
+        n.children.push(child);
+        stack.push({ a: undefined, b: bc, n: child });
+      }
+    }
+  }
   sortProfile(root, "value");
   return root;
 }
@@ -94,10 +109,14 @@ export function sandwichProfile(root: ProfileNode, name: string): { callers: Pro
     }
     return c;
   };
-  const merge = (from: ProfileNode, into: ProfileNode) => {
-    into.value += from.value;
-    into.self += from.self;
-    for (const c of from.children) merge(c, child(into, c.name));
+  const merge = (rootFrom: ProfileNode, rootInto: ProfileNode) => {
+    const mstack: { from: ProfileNode; into: ProfileNode }[] = [{ from: rootFrom, into: rootInto }];
+    while (mstack.length) {
+      const { from, into } = mstack.pop()!;
+      into.value += from.value;
+      into.self += from.self;
+      for (const c of from.children) mstack.push({ from: c, into: child(into, c.name) });
+    }
   };
   for (const n of outer) {
     // Callers: up from the call to the profile's root (left out: it is "all", not a function).
@@ -211,16 +230,20 @@ class FoldedParser {
       while (a < b && text.charCodeAt(a) <= 32) a++;
       while (b > a && text.charCodeAt(b - 1) <= 32) b--;
       if (a === b || text.charCodeAt(a) === 35 /* # */) continue;
-      const sp = text.lastIndexOf(" ", b - 1);
-      if (sp <= a) continue;
-      const value = Number(text.slice(sp + 1, b));
-      if (!(value > 0)) continue;
+      let valStart = b;
+      while (valStart > a && text.charCodeAt(valStart - 1) > 32) valStart--;
+      if (valStart <= a) continue;
+      let stackEnd = valStart;
+      while (stackEnd > a && text.charCodeAt(stackEnd - 1) <= 32) stackEnd--;
+      if (stackEnd <= a) continue;
+      const value = Number(text.slice(valStart, b));
+      if (!(value > 0) || !Number.isFinite(value)) continue;
       root.value += value;
       let at = root;
       let f = a;
-      while (f < sp) {
+      while (f < stackEnd) {
         let semi = text.indexOf(";", f);
-        if (semi < 0 || semi > sp) semi = sp;
+        if (semi < 0 || semi > stackEnd) semi = stackEnd;
         if (semi > f) {
           at = tree.child(at, text.slice(f, semi));
           at.value += value;
@@ -252,14 +275,22 @@ export function profileFromFolded(text: string, rootName = "all"): ProfileNode {
  */
 export async function profileFromFoldedAsync(
   text: string,
-  options: { rootName?: string; linesPerSlice?: number; yieldTo?: () => Promise<unknown>; onProgress?: (done: number) => void } = {},
+  options: { rootName?: string; linesPerSlice?: number; yieldTo?: () => Promise<unknown>; onProgress?: (done: number) => void; signal?: AbortSignal } = {},
 ): Promise<ProfileNode> {
+  const checkAbort = () => {
+    if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted");
+  };
+  checkAbort();
   const p = new FoldedParser(text, options.rootName ?? "all");
   const pause = options.yieldTo ?? (() => new Promise((r) => setTimeout(r, 0)));
   while (!p.done) {
+    checkAbort();
     p.step(options.linesPerSlice ?? 2000);
     options.onProgress?.(p.done ? 1 : p.progress);
-    if (!p.done) await pause();
+    if (!p.done) {
+      await pause();
+      checkAbort();
+    }
   }
   sortProfile(p.root, "value");
   return p.root;
@@ -267,26 +298,53 @@ export async function profileFromFoldedAsync(
 
 /** Builds the tree from nested `{ name, value?, children? }`. */
 export function profileFromTree(tree: ProfileTreeInput): ProfileNode {
-  const build = (t: ProfileTreeInput, parent: ProfileNode | null): ProfileNode => {
-    const n = node(t.name, parent);
-    let sum = 0;
-    for (const c of t.children ?? []) {
-      const cn = build(c, n);
-      n.children.push(cn);
-      sum += cn.value;
+  const root = node(tree.name, null);
+  const stack: { input: ProfileTreeInput; out: ProfileNode; expanded: boolean }[] = [{ input: tree, out: root, expanded: false }];
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    if (!top.expanded) {
+      top.expanded = true;
+      const kids = top.input.children;
+      if (kids && kids.length) {
+        for (let i = 0; i < kids.length; i++) {
+          const cn = node(kids[i].name, top.out);
+          top.out.children.push(cn);
+        }
+        for (let i = kids.length - 1; i >= 0; i--) {
+          stack.push({ input: kids[i], out: top.out.children[i], expanded: false });
+        }
+        continue;
+      }
     }
-    n.value = Math.max(t.value ?? sum, sum);
-    n.self = n.value - sum;
-    return n;
-  };
-  const root = build(tree, null);
+    stack.pop();
+    let sum = 0;
+    for (const cn of top.out.children) sum += cn.value;
+    const raw = top.input.value;
+    const valid = raw !== undefined && Number.isFinite(raw) && raw >= 0 ? raw : sum;
+    top.out.value = Math.max(valid, sum);
+    top.out.self = top.out.value - sum;
+  }
   sortProfile(root, "value");
   return root;
 }
 
+/** Normalizes any supported profile representation into a `ProfileNode` tree (or null when empty). */
+export function normalizeProfile(input: ProfileNode | string | ProfileTreeInput | { toTree(): ProfileNode }): ProfileNode;
+export function normalizeProfile(input: ProfileNode | string | ProfileTreeInput | { toTree(): ProfileNode } | null | undefined): ProfileNode | null;
+export function normalizeProfile(input: ProfileNode | string | ProfileTreeInput | { toTree(): ProfileNode } | null | undefined): ProfileNode | null {
+  if (input == null) return null;
+  if (typeof input === "string") return profileFromFolded(input);
+  if ("toTree" in input && typeof input.toTree === "function") return input.toTree();
+  if ("self" in input && input.self !== undefined && "depth" in input && input.depth !== undefined) return input as ProfileNode;
+  return profileFromTree(input as ProfileTreeInput);
+}
+
 /** Orders every node's children: biggest first, or by name (as flamegraph.pl does). */
 export function sortProfile(root: ProfileNode, by: "value" | "name") {
-  const cmp = by === "value" ? (a: ProfileNode, b: ProfileNode) => b.value - a.value || (a.name < b.name ? -1 : 1) : (a: ProfileNode, b: ProfileNode) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const cmp =
+    by === "value"
+      ? (a: ProfileNode, b: ProfileNode) => b.value - a.value || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+      : (a: ProfileNode, b: ProfileNode) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   const stack = [root];
   while (stack.length) {
     const n = stack.pop()!;
@@ -314,8 +372,11 @@ export interface FunctionTotal {
 export function topFunctions(root: ProfileNode, limit = Infinity): FunctionTotal[] {
   const map = new Map<string, FunctionTotal>();
   const onStack = new Map<string, number>();
-  const visit = (n: ProfileNode) => {
-    if (n.parent) {
+  const stack: { n: ProfileNode; next: number }[] = [{ n: root, next: 0 }];
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    const n = top.n;
+    if (top.next === 0 && n.parent) {
       let f = map.get(n.name);
       if (!f) map.set(n.name, (f = { name: n.name, self: 0, total: 0 }));
       f.self += n.self;
@@ -323,10 +384,13 @@ export function topFunctions(root: ProfileNode, limit = Infinity): FunctionTotal
       if (!onStack.get(n.name)) f.total += n.value;
       onStack.set(n.name, (onStack.get(n.name) ?? 0) + 1);
     }
-    for (const c of n.children) visit(c);
-    if (n.parent) onStack.set(n.name, onStack.get(n.name)! - 1);
-  };
-  visit(root);
+    if (top.next < n.children.length) {
+      stack.push({ n: n.children[top.next++], next: 0 });
+    } else {
+      stack.pop();
+      if (n.parent) onStack.set(n.name, onStack.get(n.name)! - 1);
+    }
+  }
   return [...map.values()].sort((a, b) => b.self - a.self || b.total - a.total).slice(0, limit);
 }
 

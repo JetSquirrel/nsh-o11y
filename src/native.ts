@@ -17,10 +17,13 @@ import { TimeSeries, type SeriesStore, type TimeSeriesOptions, type TraceOptions
 export interface NativeSeriesBuffer {
   seriesCount(): number;
   length(): number;
+  reserve?(additional: number): void;
   setData(x: Uint8Array, ys: Uint8Array): void;
   append(x: Uint8Array, ys: Uint8Array): void;
   appendRow(x: number, ys: number[]): void;
   clear(): void;
+  /** Frees every sample's memory now; the buffer stays usable. */
+  release?(): void;
   x(i: number): number;
   y(s: number, i: number): number;
   row(i: number): number[];
@@ -56,29 +59,74 @@ export interface WritableSeriesStore extends SeriesStore {
   /** Replaces everything. */
   setData(x: ArrayLike<number>, ys: ArrayLike<number>[]): void;
   clear(): void;
+  /** Releases backing storage and clears subscribers (optional; implemented by native stores). */
+  dispose?(): void;
   /** Where the samples live. */
   readonly backend: "ts" | "rust";
   readonly stats: TraceStats;
 }
 
-function bytes(values: ArrayLike<number>, into?: Float64Array): Uint8Array {
-  const f = into ?? new Float64Array(values.length);
-  if (!into) f.set(values as ArrayLike<number>);
+/** Indices into the flat numeric options array expected by `NativeSeriesBuffer.trace`. */
+const OPT_X0 = 0;
+const OPT_X1 = 1;
+const OPT_Y0 = 2;
+const OPT_Y1 = 3;
+const OPT_LEFT = 4;
+const OPT_TOP = 5;
+const OPT_WIDTH = 6;
+const OPT_HEIGHT = 7;
+const OPT_DENSITY = 8;
+const OPT_BASELINE = 9;
+const OPT_SPAN_GAPS = 10;
+const OPT_STEP = 11;
+const OPT_SCALE = 12;
+const OPT_LEN = 13;
+
+function bytes(values: ArrayLike<number>): Uint8Array {
+  if (values instanceof Float64Array) {
+    return new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
+  }
+  const f = new Float64Array(values.length);
+  if (ArrayBuffer.isView(values)) {
+    f.set(values as unknown as ArrayLike<number>);
+  } else {
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      f[i] = v === null || v === undefined ? NaN : v;
+    }
+  }
   return new Uint8Array(f.buffer, f.byteOffset, f.byteLength);
 }
 
 /** Series one after another, `k` values each, as f64 bytes. */
 function packColumns(ys: ArrayLike<number>[], series: number, k: number): Uint8Array {
-  const f = new Float64Array(series * k);
-  f.fill(NaN);
-  for (let s = 0; s < series; s++) {
-    const col = ys[s];
-    if (!col) continue;
-    const m = Math.min(k, col.length);
-    if (m === col.length) f.set(col as ArrayLike<number>, s * k);
-    else for (let i = 0; i < m; i++) f[s * k + i] = col[i];
+  if (series === 1 && ys[0] instanceof Float64Array && ys[0].length >= k) {
+    const col = ys[0];
+    return new Uint8Array(col.buffer, col.byteOffset, k * 8);
   }
-  return bytes(f, f);
+  const f = new Float64Array(series * k);
+  for (let s = 0; s < series; s++) {
+    const off = s * k;
+    const col = ys[s];
+    if (!col) {
+      f.fill(NaN, off, off + k);
+      continue;
+    }
+    const m = Math.min(k, col.length);
+    if (col instanceof Float64Array) {
+      f.set(m === col.length ? col : col.subarray(0, m), off);
+    } else if (ArrayBuffer.isView(col)) {
+      const view = col as unknown as Float64Array;
+      f.set(m === view.length ? view : view.subarray(0, m), off);
+    } else {
+      for (let i = 0; i < m; i++) {
+        const v = col[i];
+        f[off + i] = v === null || v === undefined ? NaN : v;
+      }
+    }
+    if (m < k) f.fill(NaN, off + m, off + k);
+  }
+  return new Uint8Array(f.buffer, f.byteOffset, f.byteLength);
 }
 
 /** A store whose samples live in Rust. */
@@ -90,17 +138,32 @@ export class NativeTimeSeries implements WritableSeriesStore {
   private buf: NativeSeriesBuffer;
   private listeners = new Set<() => void>();
   private n = 0;
-  private opts = new Array<number>(13);
+  private opts = new Array<number>(OPT_LEN);
+  private rowBuf: number[];
 
   constructor(native: NativeBackend, options: TimeSeriesOptions = {}) {
-    this.seriesCount = Math.max(1, Math.floor(options.series ?? 1));
-    this.buf = new native.SeriesBuffer(this.seriesCount, options.maxPoints ?? 0);
+    const wantSeries = Math.max(1, Math.floor(options.series ?? 1));
+    const mp = options.maxPoints;
+    const maxPoints = mp !== undefined && Number.isFinite(mp) && mp >= 1 ? Math.floor(mp) : 0;
+    this.buf = new native.SeriesBuffer(wantSeries, maxPoints);
+    this.seriesCount = this.buf.seriesCount();
+    this.rowBuf = new Array<number>(this.seriesCount);
+    const cap = options.capacity;
+    if (cap !== undefined && Number.isFinite(cap) && cap > 0 && this.buf.reserve) {
+      this.buf.reserve(Math.floor(cap));
+    }
   }
 
   private changed() {
     this.n = this.buf.length();
     this.version++;
-    for (const fn of this.listeners) fn();
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch (err) {
+        console.error("nsh-o11y: NativeTimeSeries subscriber failed", err);
+      }
+    }
   }
 
   subscribe(fn: () => void) {
@@ -118,7 +181,7 @@ export class NativeTimeSeries implements WritableSeriesStore {
   append(x: number | ArrayLike<number>, ys: ArrayLike<number> | ArrayLike<number>[]) {
     if (typeof x === "number") {
       const row = ys as ArrayLike<number>;
-      const vals = new Array<number>(this.seriesCount);
+      const vals = this.rowBuf;
       for (let s = 0; s < this.seriesCount; s++) {
         const v = row[s];
         vals[s] = v === undefined || v === null ? NaN : v;
@@ -134,6 +197,13 @@ export class NativeTimeSeries implements WritableSeriesStore {
   clear() {
     this.buf.clear();
     this.changed();
+  }
+
+  dispose() {
+    if (this.buf.release) this.buf.release();
+    else this.buf.clear();
+    this.n = 0;
+    this.listeners.clear();
   }
 
   length() {
@@ -167,19 +237,19 @@ export class NativeTimeSeries implements WritableSeriesStore {
 
   trace(s: number, o: TraceOptions): string {
     const a = this.opts;
-    a[0] = o.x0;
-    a[1] = o.x1;
-    a[2] = o.y0;
-    a[3] = o.y1;
-    a[4] = o.left;
-    a[5] = o.top;
-    a[6] = o.width;
-    a[7] = o.height;
-    a[8] = o.density ?? 1;
-    a[9] = o.baseline ?? NaN;
-    a[10] = o.spanGaps ? 1 : 0;
-    a[11] = o.step ? 1 : 0;
-    a[12] = o.scale ?? 0;
+    a[OPT_X0] = o.x0;
+    a[OPT_X1] = o.x1;
+    a[OPT_Y0] = o.y0;
+    a[OPT_Y1] = o.y1;
+    a[OPT_LEFT] = o.left;
+    a[OPT_TOP] = o.top;
+    a[OPT_WIDTH] = o.width;
+    a[OPT_HEIGHT] = o.height;
+    a[OPT_DENSITY] = o.density ?? 1;
+    a[OPT_BASELINE] = o.baseline ?? NaN;
+    a[OPT_SPAN_GAPS] = o.spanGaps ? 1 : 0;
+    a[OPT_STEP] = o.step ? 1 : 0;
+    a[OPT_SCALE] = o.scale ?? 0;
     const d = this.buf.trace(s, a);
     const st = this.buf.stats();
     this.stats.samples = st[0];

@@ -34,22 +34,36 @@ export function compareTraces(a: TraceModel, b: TraceModel): ComparisonRow[] {
   const out: ComparisonRow[] = [];
   const key = (s: Span) => `${s.service}\u0000${s.name}`;
   const pair = (as: readonly Span[], bs: readonly Span[]) => {
-    const pending = new Map<string, Span[]>();
+    const pending = new Map<string, { list: Span[]; next: number }>();
     for (const s of bs) {
       const k = key(s);
-      const list = pending.get(k);
-      if (list) list.push(s);
-      else pending.set(k, [s]);
+      let entry = pending.get(k);
+      if (!entry) pending.set(k, (entry = { list: [], next: 0 }));
+      entry.list.push(s);
     }
+    const matched = new Set<Span>();
     const pairs: [Span | undefined, Span | undefined][] = [];
-    for (const s of as) pairs.push([s, pending.get(key(s))?.shift()]);
+    for (const s of as) {
+      const entry = pending.get(key(s));
+      let mb: Span | undefined;
+      if (entry && entry.next < entry.list.length) {
+        mb = entry.list[entry.next++];
+        matched.add(mb);
+      }
+      pairs.push([s, mb]);
+    }
     // What b has left are its new calls, placed after a's in start order.
-    for (const s of bs) if (pending.get(key(s))?.includes(s)) pairs.push([undefined, s]);
+    for (const s of bs) if (!matched.has(s)) pairs.push([undefined, s]);
     return pairs;
   };
-  const walk = (sa: Span | undefined, sb: Span | undefined, depth: number) => {
+  const stack: { sa: Span | undefined; sb: Span | undefined; depth: number }[] = [];
+  const rootPairs = pair(a.roots, b.roots);
+  for (let i = rootPairs.length - 1; i >= 0; i--) stack.push({ sa: rootPairs[i][0], sb: rootPairs[i][1], depth: 0 });
+  while (stack.length) {
+    const { sa, sb, depth } = stack.pop()!;
     const s = (sa ?? sb)!;
     const delta = sa && sb ? sb.duration - sa.duration : NaN;
+    const ratio = sa && sb ? (sa.duration > 0 ? delta / sa.duration : delta > 0 ? Infinity : delta < 0 ? -Infinity : 0) : sb ? Infinity : -1;
     out.push({
       a: sa,
       b: sb,
@@ -57,11 +71,11 @@ export function compareTraces(a: TraceModel, b: TraceModel): ComparisonRow[] {
       name: s.name,
       service: s.service,
       delta,
-      ratio: sa && sb ? (sa.duration > 0 ? delta / sa.duration : 0) : sb ? Infinity : -1,
+      ratio,
     });
-    for (const [ca, cb] of pair(sa ? a.children(sa) : [], sb ? b.children(sb) : [])) walk(ca, cb, depth + 1);
-  };
-  for (const [ra, rb] of pair(a.roots, b.roots)) walk(ra, rb, 0);
+    const childPairs = pair(sa ? a.children(sa) : [], sb ? b.children(sb) : []);
+    for (let i = childPairs.length - 1; i >= 0; i--) stack.push({ sa: childPairs[i][0], sb: childPairs[i][1], depth: depth + 1 });
+  }
   return out;
 }
 
@@ -228,9 +242,9 @@ export class ComparisonEngine {
     return r.delta > 0 ? "slower" : "faster";
   }
 
-  colorOf(r: ComparisonRow, muted: string) {
+  colorOf(r: ComparisonRow, muted: string, slower = SLOWER) {
     const k = this.kind(r);
-    return k === "slower" || k === "new" ? SLOWER : k === "faster" || k === "gone" ? FASTER : muted;
+    return k === "slower" || k === "new" ? slower : k === "faster" || k === "gone" ? FASTER : muted;
   }
 
   /** How the row's change reads: "41 ms → 210 ms (+169 ms)", "new: 12 ms", "gone: 8 ms". */
@@ -241,12 +255,12 @@ export class ComparisonEngine {
     return `${formatValue(r.a.duration, "ms")} → ${formatValue(r.b.duration, "ms")} (${sign}${formatValue(Math.abs(r.delta), "ms")})`;
   }
 
-  rowLines(i: number): TooltipLine[] {
+  rowLines(i: number, slower = SLOWER): TooltipLine[] {
     const r = this.rows[i];
     if (!r) return [];
-    const lines: TooltipLine[] = [{ text: r.name }, { text: r.service, muted: true }, { text: this.changeText(r), color: this.kind(r) === "same" ? undefined : this.colorOf(r, "") }];
-    if (r.a && r.b && this.kind(r) !== "same") lines.push({ text: `${r.delta > 0 ? "+" : "−"}${Math.abs(r.ratio * 100).toFixed(0)}%`, muted: true });
-    if (r.b?.status === "error" && r.a?.status !== "error") lines.push({ text: "fails here, not in the baseline", color: SLOWER });
+    const lines: TooltipLine[] = [{ text: r.name }, { text: r.service, muted: true }, { text: this.changeText(r), color: this.kind(r) === "same" ? undefined : this.colorOf(r, "", slower) }];
+    if (r.a && r.b && this.kind(r) !== "same" && isFinite(r.ratio)) lines.push({ text: `${r.delta > 0 ? "+" : "−"}${Math.abs(r.ratio * 100).toFixed(0)}%`, muted: true });
+    if (r.b?.status === "error" && r.a?.status !== "error") lines.push({ text: "fails here, not in the baseline", color: slower });
     return lines;
   }
 
@@ -264,6 +278,8 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
   const font = fontOf(theme);
   const rh = e.rowHeight;
   const tl = e.timeline;
+  const slower = theme.error ?? SLOWER;
+  const bodyH = Math.max(0, e.height - e.header);
   if (theme.background) {
     cx.fillStyle = theme.background;
     cx.fillRect(0, 0, e.width, e.height);
@@ -271,10 +287,10 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
   e.ticks = valueTicks(0, e.span, tl.width, 90);
   cx.font = font;
   const first = Math.max(0, Math.floor(e.scrollY / rh));
-  const last = Math.min(e.rows.length - 1, Math.ceil((e.scrollY + e.height - e.header) / rh));
+  const last = Math.min(e.rows.length - 1, Math.ceil((e.scrollY + bodyH) / rh));
   cx.save();
   cx.beginPath();
-  cx.rect(0, e.header, e.width, e.height - e.header);
+  cx.rect(0, e.header, e.width, bodyH);
   cx.clip();
   const zebra = new RectBatch();
   for (let i = first; i <= last; i++) if (i % 2) zebra.add(theme.grid, 0, e.rowTop(i), e.width, rh);
@@ -300,7 +316,7 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
     }
     if (r.b) {
       const x = e.toPx(r.b.start - b0);
-      bars.add(e.colorOf(r, theme.text), x, y + rh / 2 + 1, Math.max(1, e.toPx(r.b.start - b0 + r.b.duration) - x), bh);
+      bars.add(e.colorOf(r, theme.text, slower), x, y + rh / 2 + 1, Math.max(1, e.toPx(r.b.start - b0 + r.b.duration) - x), bh);
     }
   }
   bars.fill(cx, path);
@@ -311,7 +327,7 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
     const x = 8 + r.depth * 14;
     const k = e.kind(r);
     cx.textAlign = "left";
-    cx.fillStyle = k === "gone" ? theme.muted : r.b?.status === "error" ? SLOWER : theme.text;
+    cx.fillStyle = k === "gone" ? theme.muted : r.b?.status === "error" ? slower : theme.text;
     const name = fitText(cx, font, r.name, e.label - x - 8);
     cx.fillText(name, r1(x), r1(y));
     const used = measureCached(cx, font, name);
@@ -323,7 +339,7 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
     // The change, right-aligned past the timeline: signed delta, or new / gone.
     const text = k === "new" ? "new" : k === "gone" ? "gone" : `${r.delta >= 0 ? "+" : "−"}${formatValue(Math.abs(r.delta), "ms")}`;
     cx.textAlign = "right";
-    cx.fillStyle = k === "same" ? theme.muted : e.colorOf(r, theme.muted);
+    cx.fillStyle = k === "same" ? theme.muted : e.colorOf(r, theme.muted, slower);
     cx.fillText(text, r1(e.width - 6), r1(y));
   }
   cx.restore();
@@ -355,9 +371,11 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
 export function renderComparisonOverlay(cx: Ctx2D, e: ComparisonEngine, theme: ChartTheme) {
   const cur = e.cursor >= 0 && e.cursor < e.rows.length;
   if (e.hover < 0 && !cur) return;
+  const slower = theme.error ?? SLOWER;
+  const bodyH = Math.max(0, e.height - e.header);
   cx.save();
   cx.beginPath();
-  cx.rect(0, e.header, e.width, e.height - e.header);
+  cx.rect(0, e.header, e.width, bodyH);
   cx.clip();
   if (e.hover >= 0) {
     cx.globalAlpha = 0.07;
@@ -374,5 +392,5 @@ export function renderComparisonOverlay(cx: Ctx2D, e: ComparisonEngine, theme: C
     cx.stroke();
   }
   cx.restore();
-  if (e.hover >= 0) drawTooltip(cx, theme, e.rowLines(e.hover), e.pointer.x, e.pointer.y, e.width, e.height);
+  if (e.hover >= 0) drawTooltip(cx, theme, e.rowLines(e.hover, slower), e.pointer.x, e.pointer.y, e.width, e.height);
 }

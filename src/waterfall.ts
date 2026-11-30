@@ -33,7 +33,7 @@ export class WaterfallEngine {
   height = 0;
   options: WaterfallOptions = { rowHeight: 22, labelWidth: 280, criticalPath: true, minimap: true };
   model: TraceModel | null = null;
-  rows: WaterfallRow[] = [];
+  rows: readonly WaterfallRow[] = [];
   /** The time in view, relative to the trace's start (ms). */
   v0 = 0;
   v1 = 1;
@@ -79,7 +79,7 @@ export class WaterfallEngine {
     this.miniCache = null;
   }
 
-  setRows(rows: WaterfallRow[]) {
+  setRows(rows: readonly WaterfallRow[]) {
     this.rows = rows;
     if (this.selected >= rows.length) this.selected = rows.length - 1;
     this.clampScroll();
@@ -138,6 +138,7 @@ export class WaterfallEngine {
   }
 
   zoomAt(factor: number, px: number) {
+    if (!(factor > 0) || !isFinite(factor)) return;
     const at = this.fromPx(px);
     const span = (this.v1 - this.v0) / factor;
     const f = (at - this.v0) / (this.v1 - this.v0);
@@ -246,22 +247,25 @@ export class WaterfallEngine {
     const t = this.timeline;
     const key = `${t.left}|${t.width}|${this.mini}`;
     if (this.miniCache && this.miniCache.key === key) return this.miniCache.paths;
-    const paths = new Map<string, string>();
+    const paths = new Map<string, string[]>();
     if (m && this.mini > 0) {
       const all = m.rows();
       const top = 5;
       const h = this.mini - 10;
       const rh = Math.max(0.5, Math.min(3, h / Math.max(1, all.length)));
-      all.forEach((row, i) => {
+      for (let i = 0; i < all.length; i++) {
+        const row = all[i];
         const s = row.span;
         const x = this.miniPx(s.start - m.start);
         const w = Math.max(0.75, (s.duration / this.duration) * t.width);
         const y = top + (all.length > 1 ? (i / (all.length - 1)) * (h - rh) : 0);
         const c = this.colorOf(row);
-        paths.set(c, (paths.get(c) ?? "") + `M${r1(x)} ${r1(y)}h${r1(w)}v${r1(rh)}h${r1(-w)}z`);
-      });
+        let parts = paths.get(c);
+        if (!parts) paths.set(c, (parts = []));
+        parts.push(`M${r1(x)} ${r1(y)}h${r1(w)}v${r1(rh)}h${r1(-w)}z`);
+      }
     }
-    this.miniCache = { key, paths: [...paths] };
+    this.miniCache = { key, paths: [...paths].map(([c, parts]) => [c, parts.join("")]) };
     return this.miniCache.paths;
   }
 
@@ -278,7 +282,7 @@ export class WaterfallEngine {
   }
 
   /** What the tooltip says about row i. */
-  rowLines(i: number): TooltipLine[] {
+  rowLines(i: number, errorColor = ERROR_COLOR): TooltipLine[] {
     const row = this.rows[i];
     if (!row || !this.model) return [];
     const s = row.span;
@@ -288,9 +292,9 @@ export class WaterfallEngine {
       { text: `duration ${formatValue(s.duration, "ms")} · self ${formatValue(row.self, "ms")}` },
       { text: `starts at +${formatValue(s.start - this.model.start, "ms")}`, muted: true },
     ];
-    if (s.status === "error") lines.push({ text: "error", color: ERROR_COLOR });
+    if (s.status === "error") lines.push({ text: "error", color: errorColor });
     const evs = s.events ?? [];
-    for (const ev of evs.slice(0, 4)) lines.push({ text: `◆ ${ev.name} at +${formatValue(ev.time - this.model.start, "ms")}`, color: isErrorEvent(ev) ? ERROR_COLOR : undefined, muted: !isErrorEvent(ev) });
+    for (const ev of evs.slice(0, 4)) lines.push({ text: `◆ ${ev.name} at +${formatValue(ev.time - this.model.start, "ms")}`, color: isErrorEvent(ev) ? errorColor : undefined, muted: !isErrorEvent(ev) });
     if (evs.length > 4) lines.push({ text: `+${evs.length - 4} more events`, muted: true });
     return lines;
   }
@@ -302,6 +306,8 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
   const rh = e.options.rowHeight;
   const tl = e.timeline;
   const m = e.model;
+  const errColor = theme.error ?? ERROR_COLOR;
+  const bodyH = Math.max(0, e.height - e.header);
   e.updateTicks();
   if (theme.background) {
     cx.fillStyle = theme.background;
@@ -309,14 +315,14 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
   }
   cx.font = font;
   const first = Math.max(0, Math.floor(e.scrollY / rh));
-  const last = Math.min(e.rows.length - 1, Math.ceil((e.scrollY + e.height - e.header) / rh));
+  const last = Math.min(e.rows.length - 1, Math.ceil((e.scrollY + bodyH) / rh));
 
   // Zebra rows, the selected one, and the grid at the time ticks.
   const zebra = new RectBatch();
   for (let i = first; i <= last; i++) if (i % 2 === 1) zebra.add(theme.grid, 0, e.rowTop(i), e.width, rh);
   cx.save();
   cx.beginPath();
-  cx.rect(0, e.header, e.width, e.height - e.header);
+  cx.rect(0, e.header, e.width, bodyH);
   cx.clip();
   zebra.fill(cx, path, 0.5);
   if (e.selected >= first && e.selected <= last) {
@@ -359,7 +365,7 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
         if (s.status === "error") {
           // A red edge inside the bar's own box: the bar filled red, its color filled over it inset. Fills
           // line up where a stroke around the bar would spill past it.
-          errors.add(ERROR_COLOR, l, by, w, bh);
+          errors.add(errColor, l, by, w, bh);
           if (w > 2 * ERROR_EDGE && bh > 2 * ERROR_EDGE) bars.add(e.colorOf(row), l + ERROR_EDGE, by + ERROR_EDGE, w - 2 * ERROR_EDGE, bh - 2 * ERROR_EDGE);
         } else bars.add(e.colorOf(row), l, by, w, bh);
         if (e.options.criticalPath && e.critical.has(s.spanId)) crit += `M${r1(l)} ${r1(by + bh + 2)}H${r1(rr)}`;
@@ -395,7 +401,7 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
       cx.fillStyle = theme.muted;
       cx.fill(path(toggles));
     }
-    for (const [d, color] of [[marks, theme.text], [errMarks, ERROR_COLOR]] as const) {
+    for (const [d, color] of [[marks, theme.text], [errMarks, errColor]] as const) {
       if (!d) continue;
       const p = path(d);
       cx.fillStyle = theme.surface;
@@ -416,7 +422,7 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
       dots.add(e.colorOf(row), x, y - 4, 3, 8);
       const nameMax = e.labelWidth - x - 14;
       cx.textAlign = "left";
-      cx.fillStyle = s.status === "error" ? ERROR_COLOR : theme.text;
+      cx.fillStyle = s.status === "error" ? errColor : theme.text;
       const name = fitText(cx, font, s.name, nameMax);
       cx.fillText(name, r1(x + 8), r1(y));
       const used = measureCached(cx, font, name);
@@ -511,9 +517,11 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
 export function renderWaterfallOverlay(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme) {
   const tl = e.timeline;
   const rh = e.options.rowHeight;
+  const bodyH = Math.max(0, e.height - e.header);
+  const errColor = theme.error ?? ERROR_COLOR;
   cx.save();
   cx.beginPath();
-  cx.rect(0, e.header, e.width, e.height - e.header);
+  cx.rect(0, e.header, e.width, bodyH);
   cx.clip();
   if (e.hover >= 0) {
     cx.globalAlpha = 0.07;
@@ -527,12 +535,12 @@ export function renderWaterfallOverlay(cx: Ctx2D, e: WaterfallEngine, theme: Cha
     const b = Math.min(tl.left + tl.width, Math.max(s.from, s.to));
     cx.globalAlpha = 0.14;
     cx.fillStyle = theme.selection;
-    cx.fillRect(r1(a), e.header, r1(b - a), e.height - e.header);
+    cx.fillRect(r1(a), e.header, r1(b - a), bodyH);
     cx.globalAlpha = 1;
   }
   cx.restore();
   const ms = e.miniSelection;
-  if (ms) {
+  if (ms && e.mini > 2) {
     const a = Math.max(tl.left, Math.min(ms.from, ms.to));
     const b = Math.min(tl.left + tl.width, Math.max(ms.from, ms.to));
     cx.globalAlpha = 0.2;
@@ -540,5 +548,5 @@ export function renderWaterfallOverlay(cx: Ctx2D, e: WaterfallEngine, theme: Cha
     cx.fillRect(r1(a), 1, r1(b - a), e.mini - 2);
     cx.globalAlpha = 1;
   }
-  if (!s && e.hover >= 0 && e.pointer.x > e.labelWidth) drawTooltip(cx, theme, e.rowLines(e.hover), e.pointer.x, e.pointer.y, e.width, e.height);
+  if (!s && e.hover >= 0 && e.pointer.x > e.labelWidth) drawTooltip(cx, theme, e.rowLines(e.hover, errColor), e.pointer.x, e.pointer.y, e.width, e.height);
 }

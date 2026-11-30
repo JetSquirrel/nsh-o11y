@@ -2,12 +2,10 @@
  * Canvas helpers the log, trace and profile views share: text cut to a width, a tooltip, and rectangles
  * batched into one path per color (on QuickJS each canvas call costs more than the drawing it does).
  */
-import { fontOf, measureCached, type Ctx2D, type PathFactory } from "./render";
+import { fontOf, measureCached, r1, type Ctx2D, type PathFactory } from "./render";
 import type { ChartTheme } from "./types";
 
-export function r1(v: number) {
-  return Math.round(v * 10) / 10;
-}
+export { r1 };
 
 /** `text` cut with an ellipsis to fit `max` points, or "" when not even one letter and the ellipsis fit. */
 export function fitText(cx: Pick<Ctx2D, "measureText">, font: string, text: string, max: number): string {
@@ -51,16 +49,19 @@ export class RectBatch {
   fill(cx: Ctx2D, path: PathFactory, alpha = 1) {
     if (alpha !== 1) cx.globalAlpha = alpha;
     cx.save();
-    cx.scale(0.1, 0.1);
-    for (const [color, parts] of this.paths) {
-      cx.fillStyle = color;
-      cx.fill(path(parts.join("")));
+    try {
+      cx.scale(0.1, 0.1);
+      for (const [color, parts] of this.paths) {
+        cx.fillStyle = color;
+        cx.fill(path(parts.join("")));
+      }
+    } finally {
+      cx.restore();
+      if (alpha !== 1) cx.globalAlpha = 1;
+      this.paths.clear();
+      this.last = null;
+      this.lastColor = "";
     }
-    cx.restore();
-    if (alpha !== 1) cx.globalAlpha = 1;
-    this.paths.clear();
-    this.last = null;
-    this.lastColor = "";
   }
 }
 

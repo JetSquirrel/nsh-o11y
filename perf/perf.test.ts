@@ -179,12 +179,78 @@ describe("TypeScript and Rust", () => {
       rs.append(x, [y]);
     }, { chunk: 30_000 });
     for (const [x0, x1] of [[ts.x(0), ts.x(299_999)], [ts.x(1000), ts.x(1500)], [ts.x(100_000), ts.x(160_000)]]) {
-      for (const extra of [{}, { scale: 10 }, { baseline: 290 }, { step: true }, { spanGaps: true }]) {
+      for (const extra of [{}, { scale: 10 }, { baseline: 290 }, { step: true }, { spanGaps: true }, { density: 2 }, { density: 0 }]) {
         const o = { x0, x1, y0: 0, y1: 400, left: 40, top: 10, width: 777, height: 280, ...extra };
         expect(rs.trace(0, o)).toBe(ts.trace(0, o));
+        expect(rs.stats).toEqual(ts.stats);
       }
     }
     expect(rs.extent(0, 123, 234_567)).toEqual(ts.extent(0, 123, 234_567));
+
+    // Negative / off-screen coordinates hitting halfway .5 values (JS Math.round vs Rust round parity).
+    const negTs = createTimeSeries({ backend: "ts" });
+    const negRs = createTimeSeries({ backend: "rust" });
+    const nx = new Float64Array([-1.5, -0.5, 0, 1, 2, 3]);
+    const ny = new Float64Array([10.5, 11.5, 12.5, 5, -0.5, 20.05]);
+    negTs.setData(nx, [ny]);
+    negRs.setData(nx, [ny]);
+    for (const extra of [{}, { scale: 10 }, { baseline: -0.5 }]) {
+      const o = { x0: 0, x1: 3, y0: 0, y1: 10, left: 0, top: 0, width: 3, height: 10, ...extra };
+      expect(negRs.trace(0, o)).toBe(negTs.trace(0, o));
+      expect(negRs.stats).toEqual(negTs.stats);
+    }
+
+    // Single-NaN decimated pixel column: neither backend may emit NaN coordinates.
+    const nanTs = createTimeSeries({ backend: "ts" });
+    const nanRs = createTimeSeries({ backend: "rust" });
+    const sx = new Float64Array(500);
+    const sy = new Float64Array(500);
+    for (let i = 0; i < 400; i++) {
+      sx[i] = i * 0.01;
+      sy[i] = i % 10;
+    }
+    // Sparse region: one NaN sample alone in its pixel column, followed by valid samples.
+    sx[400] = 50;
+    sy[400] = NaN;
+    for (let i = 401; i < 500; i++) {
+      sx[i] = 90 + (i - 401) * 0.1;
+      sy[i] = (i - 401) % 10;
+    }
+    nanTs.setData(sx, [sy]);
+    nanRs.setData(sx, [sy]);
+    const nanOpts = { x0: 0, x1: 100, y0: 0, y1: 10, left: 0, top: 0, width: 100, height: 50 };
+    const nanD = nanRs.trace(0, nanOpts);
+    expect(nanD).toBe(nanTs.trace(0, nanOpts));
+    expect(nanD.includes("NaN")).toBe(false);
+    expect(nanRs.stats).toEqual(nanTs.stats);
+
+    // maxPoints trimming parity (incremental + large batch + appendRow).
+    const trimTs = createTimeSeries({ backend: "ts", series: 2, maxPoints: 1_000 });
+    const trimRs = createTimeSeries({ backend: "rust", series: 2, maxPoints: 1_000 });
+    const tx = new Float64Array(5_000);
+    const ty0 = new Float64Array(5_000);
+    const ty1 = new Float64Array(5_000);
+    for (let i = 0; i < 5_000; i++) {
+      tx[i] = i * 10;
+      ty0[i] = Math.sin(i * 0.05) * 20;
+      ty1[i] = Math.cos(i * 0.03) * 15;
+    }
+    for (let i = 0; i < 4_500; i += 300) {
+      const end = Math.min(4_500, i + 300);
+      trimTs.append(tx.subarray(i, end), [ty0.subarray(i, end), ty1.subarray(i, end)]);
+      trimRs.append(tx.subarray(i, end), [ty0.subarray(i, end), ty1.subarray(i, end)]);
+    }
+    for (let i = 4_500; i < 5_000; i++) {
+      trimTs.append(tx[i], [ty0[i], ty1[i]]);
+      trimRs.append(tx[i], [ty0[i], ty1[i]]);
+    }
+    expect(trimRs.length()).toBe(trimTs.length());
+    expect(trimRs.length()).toBeLessThanOrEqual(1_000 + 125);
+    expect(trimRs.extent(0, 0, trimRs.length())).toEqual(trimTs.extent(0, 0, trimTs.length()));
+    expect(trimRs.extent(1, 0, trimRs.length())).toEqual(trimTs.extent(1, 0, trimTs.length()));
+    const trimOpts = { x0: trimTs.x(0), x1: trimTs.x(trimTs.length() - 1), y0: -25, y1: 25, left: 0, top: 0, width: 200, height: 100 };
+    expect(trimRs.trace(1, trimOpts)).toBe(trimTs.trace(1, trimOpts));
+    trimRs.dispose?.();
   }, 120_000);
 
   test("report", () => {

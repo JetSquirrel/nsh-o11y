@@ -8,15 +8,22 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, normalize } from "node:path";
+import { join, normalize, sep } from "node:path";
 import { META as adapters } from "./src/meta";
 
 const root = import.meta.dir;
+const rootNorm = normalize(root);
+const rootPrefix = rootNorm.endsWith(sep) ? rootNorm : rootNorm + sep;
 const arg = (name: string) => {
   const i = process.argv.indexOf(`--${name}`);
   return i > 0 ? process.argv[i + 1] : undefined;
 };
 const LIBS = (arg("libs") ?? "nsh,uplot,echarts,chartjs,plotly,dygraphs").split(",");
+for (const lib of LIBS) {
+  if (!adapters[lib]) {
+    throw new Error(`unknown library "${lib}" (known: ${Object.keys(adapters).join(", ")})`);
+  }
+}
 const SCENARIOS = (arg("scenarios") ?? "100000,1000000,10000000,live,dashboard").split(",");
 /** A cell that hasn't answered by then crashed or hung: the browser is killed and the cell marked. */
 const CELL_TIMEOUT = 6 * 60_000;
@@ -43,17 +50,28 @@ let browser: string | undefined;
 for (const p of candidates) if (await Bun.file(p).exists()) { browser = p; break; }
 if (!browser) throw new Error("no Chrome or Edge found: pass --browser");
 
-let waiting: ((v: any) => void) | null = null;
+let waiting: { lib: string; scenario: string; resolve: (v: any) => void } | null = null;
 const server = Bun.serve({
+  hostname: "127.0.0.1",
   port: 0,
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === "/result") {
-      waiting?.(await req.json());
+      let body: any;
+      try {
+        body = await req.json();
+      } catch {
+        return new Response("invalid json", { status: 400 });
+      }
+      if (waiting && body && body.lib === waiting.lib && String(body.scenario) === waiting.scenario) {
+        const w = waiting;
+        waiting = null;
+        w.resolve(body);
+      }
       return new Response("ok");
     }
-    const path = normalize(join(root, url.pathname));
-    if (!path.startsWith(normalize(root))) return new Response("no", { status: 403 });
+    const path = normalize(join(rootNorm, url.pathname));
+    if (path !== rootNorm && !path.startsWith(rootPrefix)) return new Response("no", { status: 403 });
     const file = Bun.file(path);
     return (await file.exists()) ? new Response(file) : new Response("not found", { status: 404 });
   },
@@ -106,7 +124,7 @@ for (const lib of LIBS) {
       continue;
     }
     const t0 = Date.now();
-    const answer = new Promise<any>((r) => (waiting = r));
+    const answer = new Promise<any>((resolve) => (waiting = { lib, scenario, resolve }));
     const b = launch(page(lib, scenario));
     const r = await Promise.race([
       answer,

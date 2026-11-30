@@ -86,7 +86,7 @@ export function serviceGraph(traces: Iterable<readonly Span[] | TraceModel>): Se
       node.first = Math.min(node.first, s.start);
       node.n++;
       if (s.status === "error") node.errors++;
-      node.durations.push(s.duration);
+      if (isFinite(s.duration)) node.durations.push(s.duration);
       if (!p) {
         node.entry = true;
         continue;
@@ -96,7 +96,7 @@ export function serviceGraph(traces: Iterable<readonly Span[] | TraceModel>): Se
       if (!edge) edges.set(key, (edge = { from: p.service, to: s.service, first: s.start, n: 0, errors: 0, durations: [], entry: false }));
       edge.n++;
       if (s.status === "error") edge.errors++;
-      edge.durations.push(s.duration);
+      if (isFinite(s.duration)) edge.durations.push(s.duration);
     }
   }
   const seconds = count > 1 ? (t1 - t0) / 1000 : 0;
@@ -154,6 +154,7 @@ export class ServiceMapEngine {
   /** Layers and the order within them, made when the graph changes. */
   private layers: number[][] = [];
   private layerOf: number[] = [];
+  private nodeIndex = new Map<string, number>();
   nodes: PlacedNode[] = [];
   edges: PlacedEdge[] = [];
   private palette: readonly string[] = [];
@@ -169,7 +170,7 @@ export class ServiceMapEngine {
   /** Show the selected service's tooltip, at its box: a tap on a touch screen, which has no hover. */
   pinned = false;
   fontSize = 11;
-  /** Failures' color, from the theme the last frame drew with. */
+  /** Failures' color, default fallback when no theme error color is supplied. */
   errorColor = ERROR_COLOR;
   measure: (t: string) => number = (t) => t.length * 6;
 
@@ -177,6 +178,8 @@ export class ServiceMapEngine {
     const prev = this.selected >= 0 ? this.graph.nodes[this.selected]?.service : undefined;
     this.graph = graph;
     this.palette = palette;
+    this.nodes = [];
+    this.edges = [];
     this.rank();
     this.selected = prev === undefined ? -1 : this.indexOf(prev);
     this.hoverNode = -1;
@@ -195,7 +198,8 @@ export class ServiceMapEngine {
   }
 
   indexOf(service: string) {
-    return this.graph.nodes.findIndex((n) => n.service === service);
+    const i = this.nodeIndex.get(service);
+    return i !== undefined ? i : this.graph.nodes.findIndex((n) => n.service === service);
   }
 
   /** Layers by longest path from the entry services, cycles broken where a walk meets them; then ordered. */
@@ -203,11 +207,15 @@ export class ServiceMapEngine {
     const g = this.graph;
     const n = g.nodes.length;
     const idx = new Map(g.nodes.map((s, i) => [s.service, i]));
+    this.nodeIndex = idx;
     const out: number[][] = g.nodes.map(() => []);
     const into: number[][] = g.nodes.map(() => []);
     g.edges.forEach((e, i) => {
-      out[idx.get(e.from)!].push(i);
-      into[idx.get(e.to)!].push(i);
+      const fi = idx.get(e.from);
+      const ti = idx.get(e.to);
+      if (fi === undefined || ti === undefined) return;
+      out[fi].push(i);
+      into[ti].push(i);
     });
     // Back edges: those reaching a service still on the walk's stack.
     const back = new Set<number>();
@@ -219,7 +227,8 @@ export class ServiceMapEngine {
         const top = stack[stack.length - 1];
         if (top.k < out[top.v].length) {
           const ei = out[top.v][top.k++];
-          const w = idx.get(g.edges[ei].to)!;
+          const w = idx.get(g.edges[ei].to);
+          if (w === undefined) continue;
           if (state[w] === 1) back.add(ei);
           else if (state[w] === 0) {
             state[w] = 1;
@@ -239,7 +248,11 @@ export class ServiceMapEngine {
     const layer = new Array<number>(n).fill(0);
     const indeg = new Array<number>(n).fill(0);
     g.edges.forEach((e, i) => {
-      if (!back.has(i)) indeg[idx.get(e.to)!]++;
+      if (back.has(i)) return;
+      const fi = idx.get(e.from);
+      const ti = idx.get(e.to);
+      if (fi === undefined || ti === undefined) return;
+      indeg[ti]++;
     });
     const queue: number[] = [];
     for (let i = 0; i < n; i++) if (!indeg[i]) queue.push(i);
@@ -247,7 +260,8 @@ export class ServiceMapEngine {
       const v = queue.shift()!;
       for (const ei of out[v]) {
         if (back.has(ei)) continue;
-        const w = idx.get(g.edges[ei].to)!;
+        const w = idx.get(g.edges[ei].to);
+        if (w === undefined) continue;
         layer[w] = Math.max(layer[w], layer[v] + 1);
         if (--indeg[w] === 0) queue.push(w);
       }
@@ -281,12 +295,12 @@ export class ServiceMapEngine {
   private backEdges = new Set<number>();
 
   /** Places the boxes and the curves for the current size; cheap to call every frame. */
-  layout() {
-    const key = `${this.width}|${this.height}|${this.fontSize}`;
+  layout(fontSize = this.fontSize) {
+    const fs = fontSize;
+    const key = `${this.width}|${this.height}|${fs}`;
     if (key === this.laidKey) return;
     this.laidKey = key;
     const g = this.graph;
-    const fs = this.fontSize;
     const pad = 12;
     const cols = Math.max(1, this.layers.length);
     // Boxes as wide as 180 points, narrower to fit every column; gaps narrow from 28 to 14 before boxes go under
@@ -300,8 +314,20 @@ export class ServiceMapEngine {
     }
     w = Math.floor(Math.max(36, Math.min(180, w)));
     const span = Math.max(0, this.width - pad * 2 - w);
+    // Valid edges and how many route back under the boxes.
+    const validEdges: { edge: ServiceEdge; fi: number; ti: number; back: boolean }[] = [];
+    let backCount = 0;
+    for (let i = 0; i < g.edges.length; i++) {
+      const edge = g.edges[i];
+      const fi = this.nodeIndex.get(edge.from);
+      const ti = this.nodeIndex.get(edge.to);
+      if (fi === undefined || ti === undefined) continue;
+      const back = this.isBack(i) || (this.layerOf[fi] ?? 0) >= (this.layerOf[ti] ?? 0);
+      if (back) backCount++;
+      validEdges.push({ edge, fi, ti, back });
+    }
     // Room under the boxes for curves that go back.
-    const below = g.edges.some((_, i) => this.isBack(i)) ? 28 : 0;
+    const below = backCount > 0 ? Math.min(48, 22 + Math.min(backCount - 1, 4) * 7) : 0;
     const room = this.height - pad * 2 - below;
     // Two lines a box (name; rate and p95) while the fullest column fits; one (the name) when it does not.
     const tallest = this.layers.reduce((m, ls) => Math.max(m, ls.length), 0);
@@ -324,10 +350,13 @@ export class ServiceMapEngine {
       }
     });
     const bottom = this.nodes.reduce((b, p) => Math.max(b, p.y + p.h), 0);
-    this.edges = g.edges.map((edge, index) => {
-      const from = this.nodes[this.indexOf(edge.from)];
-      const to = this.nodes[this.indexOf(edge.to)];
-      const back = this.isBack(index) || from.layer >= to.layer;
+    const minLow = Math.min(bottom + 12, Math.max(pad, this.height - 6));
+    const maxLow = Math.max(minLow, this.height - 6);
+    const backStep = backCount > 1 ? Math.min(8, (maxLow - minLow) / (backCount - 1)) : 0;
+    let backIdx = 0;
+    this.edges = validEdges.map(({ edge, fi, ti, back }, index) => {
+      const from = this.nodes[fi];
+      const to = this.nodes[ti];
       let pts: PlacedEdge["pts"];
       if (!back) {
         const x1 = from.x + from.w;
@@ -337,12 +366,12 @@ export class ServiceMapEngine {
         const dx = Math.max(20, (x2 - x1) / 2);
         pts = [x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2];
       } else {
-        // Out of the caller's bottom, down under the boxes, up into the callee's bottom.
+        // Out of the caller's bottom, down under the boxes (staggered within canvas bounds), up into the callee's bottom.
         const x1 = from.x + from.w * 0.6;
         const y1 = from.y + from.h;
         const x2 = to.x + to.w * 0.4;
         const y2 = to.y + to.h + 6;
-        const low = bottom + below - 4;
+        const low = minLow + backIdx++ * backStep;
         pts = [x1, y1, x1, low, x2, low, x2, y2];
       }
       return { edge, index, from, to, pts, back };
@@ -429,6 +458,7 @@ export class ServiceMapEngine {
     if (s < 0) return this.layers[0]?.[0] ?? -1;
     if (dir === "up" || dir === "down") {
       const ls = this.layers[this.layerOf[s]];
+      if (!ls || !ls.length) return -1;
       const k = ls.indexOf(s) + (dir === "down" ? 1 : -1);
       return ls[Math.max(0, Math.min(ls.length - 1, k))];
     }
@@ -445,7 +475,7 @@ export class ServiceMapEngine {
     return best >= 0 ? best : s;
   }
 
-  nodeLines(i: number): TooltipLine[] {
+  nodeLines(i: number, errorColor = this.errorColor): TooltipLine[] {
     const p = this.nodes[i];
     if (!p) return [];
     const n = p.node;
@@ -453,7 +483,7 @@ export class ServiceMapEngine {
     if (n.entry) lines.push({ text: "entry point", muted: true });
     lines.push({ text: `${this.rateText(n.rate, n.requests, "req")} · ${n.requests.toLocaleString()} in ${this.graph.traces.toLocaleString()} traces` });
     lines.push({ text: `p50 ${formatValue(n.p50, "ms")} · p95 ${formatValue(n.p95, "ms")}` });
-    if (n.errors) lines.push({ text: `${n.errors.toLocaleString()} failed (${formatValue(n.errors / n.requests, "percentunit")})`, color: this.errorColor });
+    if (n.errors) lines.push({ text: `${n.errors.toLocaleString()} failed (${formatValue(n.errors / n.requests, "percentunit")})`, color: errorColor });
     const callers = this.edges.filter((e) => e.to.index === i).map((e) => e.from.node.service);
     const callees = this.edges.filter((e) => e.from.index === i).map((e) => e.to.node.service);
     if (callers.length) lines.push({ text: `called by ${callers.join(", ")}`, muted: true });
@@ -461,7 +491,7 @@ export class ServiceMapEngine {
     return lines;
   }
 
-  edgeLines(i: number): TooltipLine[] {
+  edgeLines(i: number, errorColor = this.errorColor): TooltipLine[] {
     const e = this.edges[i];
     if (!e) return [];
     const d = e.edge;
@@ -470,7 +500,7 @@ export class ServiceMapEngine {
       { text: `${this.rateText(d.rate, d.calls, "call")} · ${d.calls.toLocaleString()} calls` },
       { text: `p50 ${formatValue(d.p50, "ms")} · p95 ${formatValue(d.p95, "ms")}` },
     ];
-    if (d.errors) lines.push({ text: `${d.errors.toLocaleString()} failed (${formatValue(d.errors / d.calls, "percentunit")})`, color: this.errorColor });
+    if (d.errors) lines.push({ text: `${d.errors.toLocaleString()} failed (${formatValue(d.errors / d.calls, "percentunit")})`, color: errorColor });
     return lines;
   }
 }
@@ -513,8 +543,7 @@ function arrow(p: PlacedEdge["pts"], size: number) {
 
 /** Edges, then the service boxes over them. */
 export function renderServiceMap(cx: Ctx2D, e: ServiceMapEngine, theme: ChartTheme, path: PathFactory) {
-  e.fontSize = theme.fontSize;
-  e.layout();
+  e.layout(theme.fontSize);
   const red = theme.error ?? ERROR_COLOR;
   e.errorColor = red;
   const font = fontOf(theme);
@@ -656,10 +685,11 @@ export function renderServiceMap(cx: Ctx2D, e: ServiceMapEngine, theme: ChartThe
 
 /** The tooltip for what the pointer is over. */
 export function renderServiceMapOverlay(cx: Ctx2D, e: ServiceMapEngine, theme: ChartTheme) {
-  if (e.hoverNode >= 0) drawTooltip(cx, theme, e.nodeLines(e.hoverNode), e.pointer.x, e.pointer.y, e.width, e.height);
-  else if (e.hoverEdge >= 0) drawTooltip(cx, theme, e.edgeLines(e.hoverEdge), e.pointer.x, e.pointer.y, e.width, e.height);
+  const red = theme.error ?? ERROR_COLOR;
+  if (e.hoverNode >= 0) drawTooltip(cx, theme, e.nodeLines(e.hoverNode, red), e.pointer.x, e.pointer.y, e.width, e.height);
+  else if (e.hoverEdge >= 0) drawTooltip(cx, theme, e.edgeLines(e.hoverEdge, red), e.pointer.x, e.pointer.y, e.width, e.height);
   else if (e.pinned && e.selected >= 0) {
     const p = e.nodes[e.selected];
-    if (p) drawTooltip(cx, theme, e.nodeLines(e.selected), p.x + p.w / 2, p.y + p.h, e.width, e.height);
+    if (p) drawTooltip(cx, theme, e.nodeLines(e.selected, red), p.x + p.w / 2, p.y + p.h, e.width, e.height);
   }
 }

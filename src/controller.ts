@@ -4,7 +4,7 @@
  */
 import { OffscreenCanvas, Path2D, signal, type Accessor } from "nsh";
 import type { ChartEngine } from "./chart";
-import { renderOverlay, renderPlot, type Ctx2D } from "./render";
+import { fontOf, measureCached, renderOverlay, renderPlot, type Ctx2D } from "./render";
 import type { ChartTheme, CursorInfo } from "./types";
 
 export interface ToImageOptions {
@@ -45,6 +45,7 @@ export class ChartController {
     if (this.engine !== engine) return;
     this.engine = null;
     this.wake = () => {};
+    this.theme = () => null;
   }
 
   /** @internal */
@@ -92,18 +93,41 @@ export class ChartController {
     if (!engine || !theme) throw new Error("nsh-o11y: the chart is not mounted");
     const w = options.width ?? engine.width;
     const h = options.height ?? engine.height;
+    if (!(w > 0) || !(h > 0) || !isFinite(w) || !isFinite(h)) {
+      throw new RangeError(`nsh-o11y: invalid image size (${w}×${h})`);
+    }
     const canvas = new OffscreenCanvas(w, h);
-    const cx = canvas.getContext("2d") as unknown as Ctx2D;
+    const cx = canvas.getContext("2d") as unknown as Ctx2D | null;
+    if (!cx) throw new Error("nsh-o11y: could not create 2D context for export");
     const ow = engine.width;
     const oh = engine.height;
-    engine.setSize(w, h);
-    engine.update();
+    const oMeasure = engine.measure;
+    const oCursorPx = engine.cursorPx;
+    const oCursorTime = engine.cursorTime;
+    const oCursorIndex = engine.cursorIndex;
+    const activeTime =
+      oCursorTime !== null
+        ? oCursorTime
+        : oCursorPx !== null && engine.store && oCursorIndex >= 0 && oCursorIndex < engine.store.length()
+          ? engine.store.x(oCursorIndex)
+          : null;
     const t = { ...theme, background: options.background ?? theme.background ?? null };
     const scale = options.scale ?? 2;
-    renderPlot(cx, engine, t, (d) => new Path2D(d), scale);
-    renderOverlay(cx, engine, t);
-    engine.setSize(ow, oh);
-    engine.update();
+    const font = fontOf(t);
+    try {
+      engine.measure = (text) => measureCached(cx, font, text);
+      if (activeTime !== null) engine.cursorTime = activeTime;
+      engine.setSize(w, h);
+      engine.update();
+      renderPlot(cx, engine, t, (d) => new Path2D(d), scale);
+      renderOverlay(cx, engine, t);
+    } finally {
+      engine.measure = oMeasure;
+      engine.cursorTime = oCursorTime;
+      engine.cursorPx = oCursorPx;
+      engine.setSize(ow, oh);
+      engine.update();
+    }
     return canvas.convertToBlob({ scale });
   }
 }

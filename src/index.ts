@@ -12,9 +12,11 @@ export {
   type NativeSeriesBuffer,
   type WritableSeriesStore,
 } from "./native";
-export { renderPlot, renderOverlay, renderStats, type Ctx2D, type PathFactory } from "./render";
+export { renderPlot, renderOverlay, renderStats, drawXAxisTicks, type RenderStats, type Ctx2D, type PathFactory } from "./render";
+export { type TooltipLine } from "./draw";
 export { formatValue, formatTime, formatTimeFull, timeStep, timeTicks, valueTicks, niceRange, niceStep, type Tick } from "./scale";
-export { PALETTE_LIGHT, PALETTE_DARK, withAlpha } from "./palette";
+export { PALETTE_LIGHT, PALETTE_DARK, parseHex, withAlpha } from "./palette";
+export { resolveTheme, isDark } from "./theme";
 export type {
   AxisOptions,
   AxisSide,

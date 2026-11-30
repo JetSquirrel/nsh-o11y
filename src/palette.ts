@@ -28,18 +28,34 @@ export const PALETTE_DARK = [
   "#e66767",
 ] as const;
 
-/** `color` (#rgb, #rrggbb or #rrggbbaa) at `alpha` (times its own), as #rrggbbaa; other colors as they are. */
-export function withAlpha(color: string, alpha: number): string {
-  let hex = color.trim();
-  if (!hex.startsWith("#")) return color;
-  hex = hex.slice(1);
-  if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
-  let base = 1;
-  if (hex.length === 8) {
-    base = parseInt(hex.slice(6), 16) / 255;
-    hex = hex.slice(0, 6);
+const HEX_RE = /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+function hex2(n: number): string {
+  return Math.round(Math.max(0, Math.min(255, n))).toString(16).padStart(2, "0");
+}
+
+/** Parses `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` into channels (r/g/b in 0..255, a in 0..1), or null. */
+export function parseHex(color: string): { r: number; g: number; b: number; a: number } | null {
+  const m = HEX_RE.exec(color.trim());
+  if (!m) return null;
+  const h = m[1];
+  if (h.length === 3 || h.length === 4) {
+    const r = parseInt(h[0] + h[0], 16);
+    const g = parseInt(h[1] + h[1], 16);
+    const b = parseInt(h[2] + h[2], 16);
+    const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+    return { r, g, b, a };
   }
-  if (hex.length !== 6) return color;
-  const a = Math.round(Math.max(0, Math.min(1, alpha * base)) * 255).toString(16).padStart(2, "0");
-  return `#${hex}${a}`;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+  return { r, g, b, a };
+}
+
+/** `color` (#rgb, #rgba, #rrggbb or #rrggbbaa) at `alpha` (times its own), as #rrggbbaa; other colors as they are. */
+export function withAlpha(color: string, alpha: number): string {
+  const p = parseHex(color);
+  if (!p) return color;
+  return `#${hex2(p.r)}${hex2(p.g)}${hex2(p.b)}${hex2(alpha * p.a * 255)}`;
 }

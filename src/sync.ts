@@ -49,6 +49,12 @@ export class ChartSync {
   /** @internal */
   _setRange(range: [number, number] | null, from: number) {
     if (!this.zoom) return;
+    const cur = this.rangeSignal();
+    const same =
+      cur.range === null && range === null
+        ? true
+        : cur.range !== null && range !== null && cur.range[0] === range[0] && cur.range[1] === range[1];
+    if (same && cur.from === from) return;
     this.rangeSignal.set({ range, from });
   }
 

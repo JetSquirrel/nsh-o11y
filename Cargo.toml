@@ -23,5 +23,5 @@ path = "native/src/lib.rs"
 nsh-core = "0.7.0"
 
 [profile.dev]
-# Tracing runs every frame: even debug builds need it optimized.
-opt-level = 2
+# Tracing runs every frame: even debug builds need it optimized (matches .cargo/config.toml).
+opt-level = 3
