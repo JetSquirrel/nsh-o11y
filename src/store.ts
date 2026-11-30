@@ -39,6 +39,8 @@ export interface SeriesStore {
   extent(s: number, i0: number, i1: number): [number, number];
   /** Traces series `s` for a viewport as SVG path data (see `TraceOptions`). */
   trace(s: number, o: TraceOptions): string;
+  /** The stats of the last `trace` call, when tracked by the store. */
+  readonly stats?: TraceStats;
   /** Calls `fn` after every change; returns a function that stops it. */
   subscribe(fn: () => void): () => void;
 }
@@ -99,6 +101,24 @@ function grow(a: Float64Array, cap: number): Float64Array {
   return b;
 }
 
+/** Copies up to `count` values into `dst[dstOffset..]`, fast-pathing TypedArrays and turning null/undefined into NaN. */
+function copyValues(dst: Float64Array, src: ArrayLike<number>, dstOffset: number, count: number) {
+  if (src instanceof Float64Array) {
+    dst.set(src.length > count ? src.subarray(0, count) : src, dstOffset);
+    return;
+  }
+  if (ArrayBuffer.isView(src)) {
+    const view = src as unknown as Float64Array;
+    dst.set(view.length > count ? view.subarray(0, count) : view, dstOffset);
+    return;
+  }
+  const m = Math.min(count, src.length);
+  for (let i = 0; i < m; i++) {
+    const v = src[i];
+    dst[dstOffset + i] = v === null || v === undefined ? NaN : v;
+  }
+}
+
 /** Rounds to 1 decimal: path coordinates in points stay sharp at 2× and 3× and keep the text short. */
 function r1(v: number): number {
   return Math.round(v * 10) / 10;
@@ -125,7 +145,10 @@ export class TimeSeries implements SeriesStore {
 
   constructor(options: TimeSeriesOptions = {}) {
     this.seriesCount = Math.max(1, Math.floor(options.series ?? 1));
-    this.maxPoints = options.maxPoints && options.maxPoints > 0 ? Math.floor(options.maxPoints) : Infinity;
+    this.maxPoints =
+      options.maxPoints !== undefined && Number.isFinite(options.maxPoints) && options.maxPoints >= 1
+        ? Math.floor(options.maxPoints)
+        : Infinity;
     this.cap = Math.max(16, Math.floor(options.capacity ?? 1024));
     this.xs = new Float64Array(this.cap);
     this.ys = [];
@@ -176,7 +199,13 @@ export class TimeSeries implements SeriesStore {
 
   private changed() {
     this.version++;
-    for (const fn of this.listeners) fn();
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch (err) {
+        console.error("nsh-o11y: TimeSeries subscriber failed", err);
+      }
+    }
   }
 
   private reserve(n: number) {
@@ -190,20 +219,38 @@ export class TimeSeries implements SeriesStore {
 
   /** Replaces everything. `ys` holds one array per series, each as long as `x`. */
   setData(x: ArrayLike<number>, ys: ArrayLike<number>[]) {
-    const n = x.length;
+    const total = x.length;
+    const skip = total > this.maxPoints ? total - this.maxPoints : 0;
+    const n = total - skip;
     this.reserve(n);
-    this.xs.set(x as ArrayLike<number>);
+    if (skip === 0) {
+      copyValues(this.xs, x, 0, n);
+    } else if (x instanceof Float64Array) {
+      this.xs.set(x.subarray(skip, total), 0);
+    } else {
+      for (let i = 0; i < n; i++) this.xs[i] = x[skip + i];
+    }
     for (let s = 0; s < this.seriesCount; s++) {
       const src = ys[s];
       const dst = this.ys[s];
       if (!src) dst.fill(NaN, 0, n);
-      else {
-        dst.set(src.length > n ? Array.prototype.slice.call(src, 0, n) : src);
+      else if (skip === 0) {
+        copyValues(dst, src, 0, n);
         if (src.length < n) dst.fill(NaN, src.length, n);
+      } else {
+        const m = Math.max(0, Math.min(n, src.length - skip));
+        if (src instanceof Float64Array) {
+          if (m > 0) dst.set(src.subarray(skip, skip + m), 0);
+        } else {
+          for (let i = 0; i < m; i++) {
+            const v = src[skip + i];
+            dst[i] = v === null || v === undefined ? NaN : v;
+          }
+        }
+        if (m < n) dst.fill(NaN, m, n);
       }
     }
     this.n = n;
-    this.trim(false);
     this.rebuild(0);
     this.changed();
   }
@@ -226,12 +273,16 @@ export class TimeSeries implements SeriesStore {
     } else {
       const k = x.length;
       if (k === 0) return;
+      if (k >= this.maxPoints) {
+        this.setData(x, ys as ArrayLike<number>[]);
+        return;
+      }
       this.reserve(start + k);
-      this.xs.set(x, start);
+      copyValues(this.xs, x, start, k);
       const cols = ys as ArrayLike<number>[];
       for (let s = 0; s < this.seriesCount; s++) {
         const src = cols[s];
-        if (src) this.ys[s].set(src.length > k ? Array.prototype.slice.call(src, 0, k) : src, start);
+        if (src) copyValues(this.ys[s], src, start, k);
         if (!src || src.length < k) this.ys[s].fill(NaN, start + (src ? src.length : 0), start + k);
       }
       this.n = start + k;
@@ -253,30 +304,42 @@ export class TimeSeries implements SeriesStore {
   private trim(batched: boolean): boolean {
     const over = this.n - this.maxPoints;
     if (over <= 0) return false;
-    if (batched && over < Math.max(64, this.maxPoints >> 3)) return false;
-    // Drop a whole number of blocks of the biggest level that fits, so levels up to it shift as they are
-    // and only those above are worked out again.
+    const slop = Math.max(64, Math.floor(this.maxPoints / 8));
+    if (batched && over < slop) return false;
+    if (!batched || over >= this.maxPoints) {
+      const n = this.n - over;
+      this.xs.copyWithin(0, over, this.n);
+      for (let s = 0; s < this.seriesCount; s++) this.ys[s].copyWithin(0, over, this.n);
+      this.n = n;
+      this.rebuild(0);
+      return true;
+    }
+    // Drop a whole number of blocks of the biggest level whose block fits in `slop`, so the remainder
+    // `over % block` stays strictly below `slop` while levels 1..=validKeep shift without recomputation.
+    const maxBlock = Math.min(slop, over);
     let keep = 0;
-    while (keep < this.levels && (FAN << (FAN_BITS * keep)) <= over) keep++;
+    while (keep < this.levels && (FAN << (FAN_BITS * keep)) <= maxBlock) keep++;
     const block = 1 << (FAN_BITS * keep);
-    const drop = batched ? over - (over % block) : over;
+    const drop = over - (over % block);
     const n = this.n - drop;
     this.xs.copyWithin(0, drop, this.n);
     for (let s = 0; s < this.seriesCount; s++) this.ys[s].copyWithin(0, drop, this.n);
     this.n = n;
-    if (!batched || drop % block !== 0) {
+    if (keep === 0 || drop === 0 || drop % block !== 0) {
       this.rebuild(0);
       return true;
     }
+    const newLevels = this.levelsFor(this.n);
+    const validKeep = Math.min(keep, newLevels);
     for (let s = 0; s < this.seriesCount; s++) {
-      for (let L = 1; L <= keep; L++) {
+      for (let L = 1; L <= validKeep; L++) {
         const shift = drop >>> (FAN_BITS * L);
         const count = this.blocks(L);
         this.mins[s][L - 1].copyWithin(0, shift, shift + count);
         this.maxs[s][L - 1].copyWithin(0, shift, shift + count);
       }
     }
-    this.rebuild(keep);
+    this.rebuild(validKeep);
     return true;
   }
 
@@ -309,7 +372,12 @@ export class TimeSeries implements SeriesStore {
   private rebuild(from: number) {
     const levels = this.levelsFor(this.n);
     for (let s = 0; s < this.seriesCount; s++) {
-      for (let L = from + 1; L <= levels; L++) {
+      if (this.mins[s].length > levels) {
+        this.mins[s].length = levels;
+        this.maxs[s].length = levels;
+      }
+      const startL = Math.min(from, this.mins[s].length) + 1;
+      for (let L = startL; L <= levels; L++) {
         const count = this.blocks(L);
         this.ensureLevel(s, L, count);
         const mn = this.mins[s][L - 1];
@@ -507,20 +575,36 @@ export class TimeSeries implements SeriesStore {
     stats.samples = 0;
     stats.points = 0;
     stats.decimated = false;
-    if (n === 0 || !(o.x1 > o.x0) || !(o.width > 0) || !(o.height > 0)) return "";
+    if (
+      n === 0 ||
+      s < 0 ||
+      s >= this.seriesCount ||
+      !Number.isFinite(o.x0) ||
+      !Number.isFinite(o.x1) ||
+      !Number.isFinite(o.y0) ||
+      !Number.isFinite(o.y1) ||
+      !Number.isFinite(o.left) ||
+      !Number.isFinite(o.top) ||
+      !Number.isFinite(o.width) ||
+      !Number.isFinite(o.height) ||
+      !(o.x1 > o.x0) ||
+      !(o.width > 0) ||
+      !(o.height > 0)
+    )
+      return "";
     var xs = this.xs;
     var y = this.ys[s];
     var x0 = o.x0;
     var left = o.left;
     // Coordinates come out as integers in 1/scale points, or in points to 1 decimal.
-    var S = o.scale !== undefined && o.scale > 0 ? o.scale : 0;
+    var S = o.scale !== undefined && Number.isFinite(o.scale) && o.scale > 0 ? o.scale : 0;
     var rr = S > 0 ? (v: number) => Math.round(v * S) : r1;
     var kx = o.width / (o.x1 - o.x0);
     var ky = o.y1 === o.y0 ? 0 : o.height / (o.y1 - o.y0);
     var bottom = o.top + o.height;
     var yb = o.y0;
     var midY = rr(o.top + o.height / 2);
-    var baseline = o.baseline !== undefined && o.baseline === o.baseline ? rr(o.baseline) : NaN;
+    var baseline = o.baseline !== undefined && Number.isFinite(o.baseline) ? rr(o.baseline) : NaN;
     var fill = baseline === baseline;
     var spanGaps = !!o.spanGaps;
     var step = !!o.step;
@@ -530,7 +614,8 @@ export class TimeSeries implements SeriesStore {
     var i1 = this.upperBound(o.x1);
     if (i1 < n) i1++;
     stats.samples = i1 - i0;
-    var cols = Math.max(1, Math.ceil(o.width * (o.density ?? 1)));
+    var density = o.density !== undefined && Number.isFinite(o.density) && o.density > 0 ? o.density : 1;
+    var cols = Math.max(1, Math.ceil(o.width * density));
     var d = "";
     var points = 0;
     // The run being drawn: whether it has begun, and its first x (to close a fill).
@@ -577,7 +662,7 @@ export class TimeSeries implements SeriesStore {
         points++;
         a++;
       } else if (xs[a] < x0) a++;
-      var c0 = Math.max(0, Math.floor((xs[a] - x0) / colW));
+      var c0 = a < i1 ? Math.max(0, Math.floor((xs[a] - x0) / colW)) : cols + 1;
       for (var c = c0; c <= cols && a < i1; c++) {
         // The samples in column c: [a, b).
         var edge = x0 + (c + 1) * colW;
@@ -680,7 +765,7 @@ export class TimeSeries implements SeriesStore {
           }
         }
         a = b;
-        if (lo > hi) {
+        if (!(lo <= hi)) {
           // Only NaNs in this column: a gap.
           if (!spanGaps && open) {
             if (fill) d += "V" + baseline + "H" + runX + "Z";
@@ -705,10 +790,16 @@ export class TimeSeries implements SeriesStore {
         // The column's stroke: down to the min and up to the max (in either order it covers them), then
         // to where the next column starts from. Points that would repeat are left out.
         if (yLo !== yHi) {
-          if (yFirst !== yLo) d += "V" + yLo;
+          if (yFirst !== yLo) {
+            d += "V" + yLo;
+            points++;
+          }
           d += "V" + yHi;
-          if (yLast !== yHi) d += "V" + yLast;
-          points += 2;
+          points++;
+          if (yLast !== yHi) {
+            d += "V" + yLast;
+            points++;
+          }
         } else if (yLast !== yFirst) {
           d += "V" + yLast;
           points++;

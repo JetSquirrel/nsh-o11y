@@ -17,26 +17,21 @@ use nsh_core::prelude::*;
 
 pub mod lod;
 
-use lod::{Series, Trace};
+use lod::{Series, Stats, Trace};
 
 #[native_module("nsh-o11y/native")]
 fn native(registry: &mut Registry) {
     registry.class::<SeriesBuffer>();
 }
 
-fn f64s(bytes: &[u8]) -> Vec<f64> {
-    bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
-}
-
-/// Splits `values` (series after series, `k` each) into columns.
-fn columns(values: Vec<f64>, series: usize, k: usize) -> Result<Vec<Vec<f64>>, String> {
-    if k == 0 {
-        return Ok(vec![Vec::new(); series]);
+/// Converts a JS number index to `usize`, rejecting negative, NaN, infinite or out-of-range values.
+#[inline]
+fn to_index(v: f64) -> Option<usize> {
+    if v.is_finite() && v >= 0. && v <= 9_007_199_254_740_991. && v < (usize::MAX as f64) {
+        Some(v as usize)
+    } else {
+        None
     }
-    if values.len() % k != 0 || values.len() / k > series {
-        return Err(format!("expected up to {series} series of {k} values, got {} values", values.len()));
-    }
-    Ok(values.chunks_exact(k).map(|c| c.to_vec()).collect())
 }
 
 /// Samples of one or more series sharing their times, with a min/max pyramid for drawing any viewport
@@ -44,14 +39,20 @@ fn columns(values: Vec<f64>, series: usize, k: usize) -> Result<Vec<Vec<f64>>, S
 #[class]
 pub struct SeriesBuffer {
     inner: Series,
+    last_stats: Stats,
 }
 
 #[class]
 impl SeriesBuffer {
     /// `series` y columns; keep at most `maxPoints` samples (0: no limit).
     pub fn new(series: f64, max_points: f64) -> Self {
-        let max = if max_points.is_finite() && max_points > 0. { max_points as usize } else { 0 };
-        SeriesBuffer { inner: Series::new(series.clamp(1., 1024.) as usize, max) }
+        let count = if series.is_finite() { series.floor().clamp(1., 1024.) as usize } else { 1 };
+        let max = if max_points.is_finite() && max_points >= 1. {
+            max_points.floor().min((usize::MAX - 1) as f64) as usize
+        } else {
+            0
+        };
+        SeriesBuffer { inner: Series::new(count, max), last_stats: Stats::default() }
     }
 
     /// How many series (y columns) it holds.
@@ -64,46 +65,60 @@ impl SeriesBuffer {
         self.inner.len() as f64
     }
 
+    /// Pre-allocates room for at least `additional` more samples.
+    pub fn reserve(&mut self, additional: f64) {
+        if let Some(n) = to_index(additional) {
+            self.inner.reserve(n);
+        }
+    }
+
     /// Replaces everything: `x` the times, `ys` the series one after another, each as long as `x` (f64 LE).
     pub fn set_data(&mut self, x: Vec<u8>, ys: Vec<u8>) -> Result<(), String> {
-        let x = f64s(&x);
-        let cols = columns(f64s(&ys), self.inner.series_count(), x.len())?;
-        self.inner.set_data(x, cols);
-        Ok(())
+        self.inner.set_data_bytes(&x, &ys)
     }
 
     /// Adds samples: `x` their times, `ys` the series one after another, as many each (f64 LE).
     pub fn append(&mut self, x: Vec<u8>, ys: Vec<u8>) -> Result<(), String> {
-        let x = f64s(&x);
-        let cols = columns(f64s(&ys), self.inner.series_count(), x.len())?;
-        self.inner.append(&x, &cols);
-        Ok(())
+        self.inner.append_bytes(&x, &ys)
     }
 
     /// Adds one sample: its time and each series' value.
     pub fn append_row(&mut self, x: f64, ys: Vec<f64>) {
-        let cols: Vec<Vec<f64>> = ys.into_iter().map(|v| vec![v]).collect();
-        self.inner.append(&[x], &cols);
+        self.inner.append_row(x, &ys);
     }
 
     /// Drops every sample.
     pub fn clear(&mut self) {
         self.inner.clear();
+        self.last_stats = Stats::default();
     }
 
-    /// The time of sample `i` (NaN past the end).
+    /// Drops every sample and releases all backing memory immediately.
+    pub fn release(&mut self) {
+        self.inner.dispose();
+        self.last_stats = Stats::default();
+    }
+
+    /// The time of sample `i` (NaN past the end or invalid index).
     pub fn x(&self, i: f64) -> f64 {
-        self.inner.x.get(i as usize).copied().unwrap_or(f64::NAN)
+        to_index(i).and_then(|i| self.inner.x(i)).unwrap_or(f64::NAN)
     }
 
     /// Series `s`'s value at sample `i` (NaN: none).
     pub fn y(&self, s: f64, i: f64) -> f64 {
-        self.inner.y.get(s as usize).and_then(|c| c.get(i as usize)).copied().unwrap_or(f64::NAN)
+        match (to_index(s), to_index(i)) {
+            (Some(s), Some(i)) => self.inner.y(s, i).unwrap_or(f64::NAN),
+            _ => f64::NAN,
+        }
     }
 
     /// Every series' value at sample `i`.
     pub fn row(&self, i: f64) -> Vec<f64> {
-        self.inner.y.iter().map(|c| c.get(i as usize).copied().unwrap_or(f64::NAN)).collect()
+        let count = self.inner.series_count();
+        let Some(i) = to_index(i) else {
+            return vec![f64::NAN; count];
+        };
+        (0..count).map(|s| self.inner.y(s, i).unwrap_or(f64::NAN)).collect()
     }
 
     /// The first sample at or after `x` (the length when none).
@@ -123,11 +138,15 @@ impl SeriesBuffer {
 
     /// [min, max] of series `s` over samples [i0, i1), NaNs skipped.
     pub fn extent(&self, s: f64, i0: f64, i1: f64) -> Vec<f64> {
-        let s = s as usize;
-        if s >= self.inner.series_count() {
+        let Some(s) = to_index(s) else {
+            return vec![f64::INFINITY, f64::NEG_INFINITY];
+        };
+        if s >= self.inner.series_count() || i0.is_nan() || i1.is_nan() {
             return vec![f64::INFINITY, f64::NEG_INFINITY];
         }
-        let (a, b) = (i0.max(0.) as usize, (i1.max(0.) as usize).min(self.inner.len()));
+        let len = self.inner.len();
+        let a = if i0 <= 0. { 0 } else if i0 >= len as f64 { len } else { i0 as usize };
+        let b = if i1 <= 0. { 0 } else if i1 >= len as f64 { len } else { i1 as usize };
         let (lo, hi) = self.inner.range_min_max(s, a, b);
         vec![lo, hi]
     }
@@ -135,17 +154,28 @@ impl SeriesBuffer {
     /// Series `s` as SVG path data. `o`: x0, x1, y0, y1, left, top, width, height, density, baseline (NaN:
     /// a line), spanGaps (1/0), step (1/0), and optionally scale (integers in 1/scale points; 0: decimals).
     pub fn trace(&mut self, s: f64, o: Vec<f64>) -> Result<String, String> {
-        let [x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps, step, ref rest @ ..] = o[..] else {
-            return Err(format!("trace takes 12 or 13 values, not {}", o.len()));
+        let (x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps, step, scale) = match o[..] {
+            [x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps, step] => {
+                (x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps, step, 0.)
+            }
+            [x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps, step, scale] => {
+                (x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps, step, scale)
+            }
+            _ => return Err(format!("trace takes 12 or 13 values, not {}", o.len())),
         };
-        let scale = rest.first().copied().unwrap_or(0.);
+        let Some(s) = to_index(s) else {
+            self.last_stats = Stats::default();
+            return Ok(String::new());
+        };
         let t = Trace { x0, x1, y0, y1, left, top, width, height, density, baseline, span_gaps: span_gaps != 0., step: step != 0., scale };
-        Ok(self.inner.trace(s as usize, &t))
+        let (path, stats) = self.inner.trace(s, &t);
+        self.last_stats = stats;
+        Ok(path)
     }
 
     /// The last trace's samples, points and whether it decimated (1/0).
     pub fn stats(&self) -> Vec<f64> {
-        let s = self.inner.stats;
+        let s = self.last_stats;
         vec![s.samples as f64, s.points as f64, if s.decimated { 1. } else { 0. }]
     }
 }

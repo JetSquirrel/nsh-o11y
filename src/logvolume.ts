@@ -10,6 +10,7 @@ import type { ChartTheme } from "./types";
 
 /** Bars are stacked most severe at the bottom, where the eye finds them. */
 const STACK: readonly LogLevel[] = ["fatal", "error", "warn", "info", "debug", "trace"];
+const STACK_TOP_DOWN: readonly LogLevel[] = [...STACK].reverse();
 
 export class LogVolumeEngine {
   width = 0;
@@ -48,18 +49,38 @@ export class LogVolumeEngine {
     }
     this.x0 = x0;
     this.x1 = x1;
-    const yLabel = this.measure("0000") + 8;
-    this.plot = {
-      left: Math.round(yLabel),
-      top: 4,
-      width: Math.max(1, this.width - Math.round(yLabel) - 4),
-      height: Math.max(1, this.height - 4 - Math.round(this.fontSize * 1.9)),
+    const h = Math.max(1, this.height - 4 - Math.round(this.fontSize * 1.9));
+    const estLeft = Math.round(this.measure("0000") + 8);
+    const estWidth = Math.max(1, this.width - estLeft - 4);
+    let step = timeStep((x1 - x0) / Math.max(1, estWidth / 6));
+    const histFilter = { levels: filter.levels, text: filter.text };
+    this.hist = store.histogram(x0, x1, step, histFilter);
+    const computeY = () => {
+      const top = Math.max(1, this.hist!.max);
+      this.yTicks = valueTicks(0, top, h, 22).filter((v) => v === Math.round(v));
+      this.yMax = Math.max(top, this.yTicks.length ? this.yTicks[this.yTicks.length - 1] : top);
+      let labelW = this.measure("0");
+      for (const v of this.yTicks) {
+        if (v === 0) continue;
+        labelW = Math.max(labelW, this.measure(formatValue(v, "short")));
+      }
+      return Math.ceil(labelW + 10);
     };
-    const step = timeStep((x1 - x0) / Math.max(1, this.plot.width / 6));
-    this.hist = store.histogram(x0, x1, step, { levels: filter.levels, text: filter.text });
-    const top = Math.max(1, this.hist.max);
-    this.yTicks = valueTicks(0, top, this.plot.height, 22).filter((v) => v === Math.round(v));
-    this.yMax = Math.max(top, this.yTicks.length ? this.yTicks[this.yTicks.length - 1] : top);
+    let left = computeY();
+    let plotWidth = Math.max(1, this.width - left - 4);
+    const finalStep = timeStep((x1 - x0) / Math.max(1, plotWidth / 6));
+    if (finalStep !== step) {
+      step = finalStep;
+      this.hist = store.histogram(x0, x1, step, histFilter);
+      left = computeY();
+      plotWidth = Math.max(1, this.width - left - 4);
+    }
+    this.plot = {
+      left,
+      top: 4,
+      width: plotWidth,
+      height: h,
+    };
     this.xTicks = timeTicks(x0, x1, this.plot.width, 90, this.timeZone).ticks;
     // The buckets were just made again (lines streamed in, the window slid): what is under a still pointer?
     if (this.hover >= 0) this.hover = this.inPlot(this.hoverX, this.plot.top + 1) ? this.bucketAt(this.hoverX) : -1;
@@ -107,7 +128,7 @@ export class LogVolumeEngine {
     const t = h.t0 + k * h.step;
     let total = 0;
     const parts: string[] = [];
-    for (const l of [...STACK].reverse()) {
+    for (const l of STACK_TOP_DOWN) {
       const c = h.counts[l][k];
       total += c;
       if (c > 0) parts.push(`${l} ${c.toLocaleString()}`);
@@ -153,19 +174,23 @@ export function renderLogVolume(cx: Ctx2D, e: LogVolumeEngine, theme: ChartTheme
     const bars = new RectBatch();
     const bw = (h.step / (e.x1 - e.x0)) * plot.width;
     const gap = bw > 4 ? 1 : 0;
+    const errColor = e.colors.error === LOG_LEVEL_COLORS.error && theme.error ? theme.error : e.colors.error;
     for (let k = 0; k < h.buckets; k++) {
       const x = e.toPx(h.t0 + k * h.step);
       const l = Math.max(plot.left, x);
       const rr = Math.min(plot.left + plot.width, x + bw - gap);
       if (rr <= l) continue;
       let acc = 0;
+      let curBottom = bottom;
       for (const lv of STACK) {
         const c = h.counts[lv][k];
         if (!c) continue;
-        const y0 = e.toPy(acc);
         acc += c;
-        const y1 = e.toPy(acc);
-        bars.add(e.colors[lv], l, y1, rr - l, Math.max(1, y0 - y1));
+        const idealTop = e.toPy(acc);
+        const top = Math.max(plot.top, Math.min(curBottom - 1, idealTop));
+        const drawH = curBottom - top;
+        if (drawH > 0) bars.add(lv === "error" ? errColor : e.colors[lv], l, top, rr - l, drawH);
+        curBottom = top;
       }
     }
     bars.fill(cx, path, 0.85);

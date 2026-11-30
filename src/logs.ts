@@ -81,10 +81,10 @@ export class LogStore {
   epoch = 0;
 
   constructor(options: LogStoreOptions = {}) {
-    this.maxEntries = options.maxEntries ?? Infinity;
+    this.maxEntries = options.maxEntries && options.maxEntries > 0 ? Math.floor(options.maxEntries) : Infinity;
   }
 
-  static from(entries: LogEntry[], options?: LogStoreOptions) {
+  static from(entries: readonly LogEntry[], options?: LogStoreOptions) {
     const s = new LogStore(options);
     s.setEntries(entries);
     return s;
@@ -107,17 +107,33 @@ export class LogStore {
   /** Adds lines. They may come a little out of order: each goes where its time puts it. */
   append(entry: LogEntry | readonly LogEntry[]) {
     const list = Array.isArray(entry) ? (entry as readonly LogEntry[]) : [entry as LogEntry];
-    for (const e of list) {
-      const n = this.entries.length;
-      if (!n || e.time >= this.entries[n - 1].time) {
-        this.entries.push(e);
-        this.search.push(undefined);
-      } else {
-        const i = this.upper(e.time);
-        this.entries.splice(i, 0, e);
-        this.search.splice(i, 0, undefined);
-        this.moved();
+    if (list.length === 0) return;
+    let outOfOrder = false;
+    let prevTime = this.entries.length ? this.entries[this.entries.length - 1].time : -Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i].time;
+      if (t < prevTime) {
+        outOfOrder = true;
+        break;
       }
+      prevTime = t;
+    }
+    if (!outOfOrder) {
+      for (let i = 0; i < list.length; i++) {
+        this.entries.push(list[i]);
+        this.search.push(undefined);
+      }
+    } else if (list.length === 1) {
+      const e = list[0];
+      const i = this.upper(e.time);
+      this.entries.splice(i, 0, e);
+      this.search.splice(i, 0, undefined);
+      this.moved();
+    } else {
+      for (let i = 0; i < list.length; i++) this.entries.push(list[i]);
+      this.entries.sort((a, b) => a.time - b.time);
+      this.search = new Array<string | undefined>(this.entries.length).fill(undefined);
+      this.moved();
     }
     // Drop the oldest in batches (a tenth over the limit) so a live stream doesn't splice every line.
     if (this.entries.length > this.maxEntries * 1.1 || (this.maxEntries < 100 && this.entries.length > this.maxEntries)) {
@@ -132,7 +148,7 @@ export class LogStore {
   setEntries(entries: readonly LogEntry[]) {
     this.entries = entries.slice().sort((a, b) => a.time - b.time);
     if (this.entries.length > this.maxEntries) this.entries.splice(0, this.entries.length - this.maxEntries);
-    this.search = new Array(this.entries.length);
+    this.search = new Array<string | undefined>(this.entries.length).fill(undefined);
     this.moved();
     this.changed();
   }
@@ -174,12 +190,26 @@ export class LogStore {
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
   }
 
   private changed() {
     this.version++;
-    for (const fn of this.listeners) fn();
+    let firstErr: unknown;
+    let threw = false;
+    for (const fn of this.listeners) {
+      try {
+        fn();
+      } catch (e) {
+        if (!threw) {
+          threw = true;
+          firstErr = e;
+        }
+      }
+    }
+    if (threw) throw firstErr;
   }
 
   /** The first index whose time is >= t. */
@@ -187,7 +217,7 @@ export class LogStore {
     let lo = 0;
     let hi = this.entries.length;
     while (lo < hi) {
-      const m = (lo + hi) >> 1;
+      const m = (lo + hi) >>> 1;
       if (this.entries[m].time < t) lo = m + 1;
       else hi = m;
     }
@@ -199,7 +229,7 @@ export class LogStore {
     let lo = 0;
     let hi = this.entries.length;
     while (lo < hi) {
-      const m = (lo + hi) >> 1;
+      const m = (lo + hi) >>> 1;
       if (this.entries[m].time <= t) lo = m + 1;
       else hi = m;
     }
@@ -229,11 +259,18 @@ export class LogStore {
     return [f.from !== undefined ? this.lower(f.from) : 0, f.to !== undefined ? this.upper(f.to) : this.entries.length];
   }
 
-  private static levelMask(f: LogFilter): boolean[] | null {
-    if (!f.levels) return null;
+  private static levelMask(f: LogFilter): { mask: boolean[] | null; bits: number } {
+    if (!f.levels) return { mask: null, bits: -1 };
     const m = [false, false, false, false, false, false];
-    for (const l of f.levels) m[LEVEL_INDEX[l]] = true;
-    return m;
+    let bits = 0;
+    for (const l of f.levels) {
+      const idx = LEVEL_INDEX[l];
+      if (idx !== undefined) {
+        m[idx] = true;
+        bits |= 1 << idx;
+      }
+    }
+    return { mask: m, bits };
   }
 
   /**
@@ -241,14 +278,14 @@ export class LogStore {
    * are kept; while only appends happen, a kept answer is extended by looking at the new lines alone.
    * The array returned is never changed afterwards.
    */
-  query(f: LogFilter = {}): number[] {
-    const key = `${f.levels ? f.levels.join(",") : "*"}|${f.text ?? ""}|${f.from ?? ""}|${f.to ?? ""}`;
+  query(f: LogFilter = {}): readonly number[] {
     const [a, b] = this.bounds(f);
-    const levels = LogStore.levelMask(f);
+    const { mask: levels, bits } = LogStore.levelMask(f);
     const needle = (f.text ?? "").trim().toLowerCase();
+    const key = JSON.stringify([bits, needle, f.from ?? null, f.to ?? null]);
     const hit = this.queries.get(key);
     let from = a;
-    let base: number[] | null = null;
+    let base: readonly number[] | null = null;
     if (hit && hit.epoch === this.epoch) {
       if (hit.scanned >= this.entries.length) return hit.result;
       from = Math.max(a, hit.scanned);
@@ -257,7 +294,7 @@ export class LogStore {
     const out: number[] = [];
     if (!levels && !needle) for (let i = from; i < b; i++) out.push(i);
     else for (let i = from; i < b; i++) if (this.passes(i, levels, needle)) out.push(i);
-    const result = base ? (out.length ? base.concat(out) : base) : out;
+    const result: readonly number[] = base ? (out.length ? base.concat(out) : base) : out;
     this.queries.delete(key);
     this.queries.set(key, { epoch: this.epoch, scanned: this.entries.length, result });
     // The view asks a few filters a frame (the list, the toggles' counts, the histogram): keep four.
@@ -265,7 +302,7 @@ export class LogStore {
     return result;
   }
 
-  private queries = new Map<string, { epoch: number; scanned: number; result: number[] }>();
+  private queries = new Map<string, { epoch: number; scanned: number; result: readonly number[] }>();
 
   /** How many lines of each level pass the filter's text and range (its levels ignored: the counts on the level toggles). */
   levelCounts(f: LogFilter = {}): Record<LogLevel, number> {
@@ -285,20 +322,32 @@ export class LogStore {
    * calendar-friendly one), of the lines passing the filter's levels and text (not its range).
    */
   histogram(t0: number, t1: number, step: number, f: LogFilter = {}): LogHistogram {
-    const start = Math.floor(t0 / step) * step;
-    const buckets = Math.max(1, Math.ceil((t1 - start) / step) + (t1 === start ? 1 : 0));
+    const MAX_BUCKETS = 100_000;
+    if (!isFinite(t0) || !isFinite(t1) || !(step > 0) || !isFinite(step) || t1 < t0) {
+      const counts = {} as Record<LogLevel, Float64Array>;
+      for (const l of LOG_LEVELS) counts[l] = new Float64Array(0);
+      return { t0: isFinite(t0) ? t0 : 0, step: step > 0 && isFinite(step) ? step : 1, buckets: 0, counts, max: 0 };
+    }
+    let effStep = step;
+    let start = Math.floor(t0 / effStep) * effStep;
+    let buckets = Math.max(1, Math.ceil((t1 - start) / effStep) + (t1 === start ? 1 : 0));
+    if (buckets > MAX_BUCKETS) {
+      effStep = (t1 - t0) / MAX_BUCKETS;
+      start = Math.floor(t0 / effStep) * effStep;
+      buckets = Math.max(1, Math.ceil((t1 - start) / effStep) + (t1 === start ? 1 : 0));
+    }
     const counts = {} as Record<LogLevel, Float64Array>;
     for (const l of LOG_LEVELS) counts[l] = new Float64Array(buckets);
-    const levels = LogStore.levelMask(f);
+    const { mask: levels } = LogStore.levelMask(f);
     const needle = (f.text ?? "").trim().toLowerCase();
     const end = this.upper(t1);
     if (!needle) {
       // Each bucket's counts are differences of the running counts at its edges: a binary search per
       // edge, so a frame costs the same at a thousand lines as at a million.
       const c = this.counts();
-      let lo = this.lower(start);
+      let lo = this.lower(t0);
       for (let k = 0; k < buckets; k++) {
-        const hi = Math.min(end, this.lower(start + (k + 1) * step));
+        const hi = Math.max(lo, Math.min(end, this.lower(start + (k + 1) * effStep)));
         for (let l = 0; l < 6; l++) if (!levels || levels[l]) counts[LOG_LEVELS[l]][k] = c[l][hi] - c[l][lo];
         lo = hi;
       }
@@ -308,13 +357,13 @@ export class LogStore {
       let i = 0;
       let hi = m.length;
       while (i < hi) {
-        const mid = (i + hi) >> 1;
-        if (this.entries[m[mid]].time < start) i = mid + 1;
+        const mid = (i + hi) >>> 1;
+        if (this.entries[m[mid]].time < t0) i = mid + 1;
         else hi = mid;
       }
       for (; i < m.length && m[i] < end; i++) {
         const e = this.entries[m[i]];
-        const k = Math.floor((e.time - start) / step);
+        const k = Math.floor((e.time - start) / effStep);
         if (k >= 0 && k < buckets) counts[levelOf(e.level)][k]++;
       }
     }
@@ -324,6 +373,6 @@ export class LogStore {
       for (const l of LOG_LEVELS) s += counts[l][k];
       if (s > max) max = s;
     }
-    return { t0: start, step, buckets, counts, max };
+    return { t0: start, step: effStep, buckets, counts, max };
   }
 }

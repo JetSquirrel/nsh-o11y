@@ -5,13 +5,28 @@
  * a cell for its count and the column's percentiles. With `sync`, it shares the crosshair with the time
  * series charts and follows their zoom.
  */
-import { Canvas, Path2D, Text, View, cleanup, computed, effect, signal, untracked, type GestureResponderEvent, type MouseEvent, type ViewStyle } from "nsh";
+import {
+  Canvas,
+  Text,
+  View,
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  type GestureResponderEvent,
+  type KeyEvent,
+  type MouseEvent,
+  type ViewRef,
+  type ViewStyle,
+} from "nsh";
 import { HeatmapEngine, HeatmapStore, PERCENTILE_COLORS, type Exemplar, heatRamp, renderHeatmap, renderHeatmapOverlay } from "./distribution";
 import { fontOf, measureCached, type Ctx2D } from "./render";
 import { formatValue, type TimeZone, type Unit } from "./scale";
 import type { ChartSync } from "./sync";
-import { isDark, resolveTheme } from "./theme";
-import type { ChartColors, ChartTheme } from "./types";
+import { isDark } from "./theme";
+import type { ChartColors } from "./types";
+import { PATH, asCtx2D, useFrameScheduler, useTheme } from "./ui-utils";
 
 export interface HeatmapProps {
   data: HeatmapStore;
@@ -42,53 +57,59 @@ export interface HeatmapProps {
   accessibilityLabel?: string;
 }
 
-const PATH = (d: string) => new Path2D(d);
+const DEFAULT_PERCENTILES: readonly number[] = [0.5, 0.99];
+const KEYS = ["left", "right", "enter", "space", "escape"] as const;
 
 export function Heatmap(props: HeatmapProps) {
   const e = new HeatmapEngine();
-  const plotFrame = signal(0);
-  const overlayFrame = signal(0);
+  const { plotFrame, overlayFrame, invalidatePlot, invalidateOverlay } = useFrameScheduler();
   const range = signal<[number, number] | null>(null);
-  const theme = computed<ChartTheme>(() => resolveTheme(props.colors, props.fontFamily, props.fontSize));
-  let raf: number | undefined;
-  let syncId = 0;
+  const theme = useTheme(props);
+  const ramp = computed(() => heatRamp(isDark(theme()), props.ramp));
+  const legendRamp = computed(() => ramp().filter((_, i) => i % 3 === 0));
+  let activeSyncId = 0;
+  let plotRef: ViewRef | undefined;
 
   effect(() => {
     const st = props.data;
     untracked(() => {
       e.store = st;
       e.hover = null;
-      plotFrame.update((n) => n + 1);
+      e.hoverExemplar = null;
+      invalidatePlot();
     });
-    const off = st.subscribe(() => {
-      if (raf === undefined)
-        raf = requestAnimationFrame(() => {
-          raf = undefined;
-          plotFrame.update((n) => n + 1);
-        });
-    });
+    const off = st.subscribe(invalidatePlot);
     cleanup(off);
-  });
-  cleanup(() => {
-    if (raf !== undefined) cancelAnimationFrame(raf);
   });
 
   effect(() => {
     const sync = props.sync;
     if (!sync) return;
-    syncId = sync._join();
+    const id = sync._join();
+    activeSyncId = id;
     effect(() => {
       const c = sync._cursor();
-      if (c.from === syncId) return;
+      if (c.from === id) return;
       untracked(() => {
         e.syncTime = c.time;
-        overlayFrame.update((n) => n + 1);
+        invalidateOverlay();
       });
     });
     effect(() => {
       const r = sync._range();
       untracked(() => range.set(r.range));
     });
+    cleanup(() => {
+      if (sync._cursor().from === id) sync._setCursor(null, id);
+      if (activeSyncId === id) activeSyncId = 0;
+      e.syncTime = null;
+      range.set(null);
+      invalidatePlot();
+    });
+  });
+
+  cleanup(() => {
+    plotRef = undefined;
   });
 
   const viewRange = (): [number, number] => {
@@ -102,17 +123,41 @@ export function Heatmap(props: HeatmapProps) {
     return props.window ? [ext[1] - props.window, ext[1]] : ext;
   };
 
+  const qs = () => props.percentiles ?? DEFAULT_PERCENTILES;
+
+  const prepare = (c: Ctx2D, width: number, height: number) => {
+    const t = untracked(theme);
+    const font = fontOf(t);
+    c.font = font;
+    e.measure = (s) => measureCached(c, font, s);
+    e.unit = props.unit ?? "ms";
+    e.timeZone = props.timeZone ?? "local";
+    e.fontSize = t.fontSize;
+    e.percentiles = [...qs()];
+    e.ramp = untracked(ramp);
+    e.showExemplars = props.exemplars ?? true;
+    const [x0, x1] = untracked(viewRange);
+    e.setSize(width, height);
+    e.update(x0, x1);
+    return t;
+  };
+
   const onMouseMove = (ev: MouseEvent) => {
+    const prevExemplar = e.hoverExemplar;
+    const prevHover = e.hover;
     e.pointer = { x: ev.position.x, y: ev.position.y };
     e.hoverExemplar = e.exemplarAt(ev.position.x, ev.position.y);
     e.hover = e.hoverExemplar ? null : e.cellAt(ev.position.x, ev.position.y);
     const vc = e.hover ? e.cols[e.hover.col] : undefined;
-    props.sync?._setCursor(vc ? vc.time + vc.span / 2 : null, syncId);
-    overlayFrame.update((n) => n + 1);
+    const cursorTime = e.hoverExemplar ? e.hoverExemplar.time : vc ? vc.time + vc.span / 2 : null;
+    props.sync?._setCursor(cursorTime, activeSyncId);
+    if (e.hoverExemplar || e.hover || prevExemplar || prevHover) invalidateOverlay();
   };
+
   // A tap (a click, or a finger) on an exemplar opens it.
   let tap: { origin: number; originY: number; x: number; y: number } | null = null;
   const onGrant = (ev: GestureResponderEvent) => {
+    plotRef?.focus();
     tap = { origin: ev.pageX - ev.locationX, originY: ev.pageY - ev.locationY, x: ev.locationX, y: ev.locationY };
     return true;
   };
@@ -127,13 +172,55 @@ export function Heatmap(props: HeatmapProps) {
     if (ex) props.onExemplarClick?.(ex);
   };
   const onMouseLeave = () => {
+    if (!e.hoverExemplar && !e.hover) return;
     e.hoverExemplar = null;
     e.hover = null;
-    props.sync?._setCursor(null, syncId);
-    overlayFrame.update((n) => n + 1);
+    props.sync?._setCursor(null, activeSyncId);
+    invalidateOverlay();
   };
 
-  const qs = () => props.percentiles ?? [0.5, 0.99];
+  const onKeyDown = (ev: KeyEvent) => {
+    if (ev.key === "Escape") {
+      if (!e.hoverExemplar && !e.hover) return;
+      e.hoverExemplar = null;
+      e.hover = null;
+      props.sync?._setCursor(null, activeSyncId);
+      invalidateOverlay();
+      return;
+    }
+    if ((ev.key === "Enter" || ev.key === " ") && e.hoverExemplar) {
+      props.onExemplarClick?.(e.hoverExemplar);
+      return;
+    }
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    const step = ev.key === "ArrowRight" ? 1 : -1;
+    // Step through visible exemplars when present, otherwise step across columns.
+    if (e.showExemplars && e.shown.length > 0) {
+      const sorted = e.shown.slice().sort((a, b) => a.time - b.time || a.value - b.value);
+      const cur = e.hoverExemplar ? sorted.indexOf(e.hoverExemplar) : -1;
+      const nextIdx = cur < 0 ? (step > 0 ? 0 : sorted.length - 1) : Math.max(0, Math.min(sorted.length - 1, cur + step));
+      const ex = sorted[nextIdx];
+      e.hoverExemplar = ex;
+      e.hover = null;
+      e.pointer = e.exemplarPoint(ex);
+      props.sync?._setCursor(ex.time, activeSyncId);
+      invalidateOverlay();
+      return;
+    }
+    if (e.cols.length > 0 && e.store) {
+      const cur = e.hover ? e.hover.col : -1;
+      const nextCol = cur < 0 ? (step > 0 ? 0 : e.cols.length - 1) : Math.max(0, Math.min(e.cols.length - 1, cur + step));
+      const vc = e.cols[nextCol];
+      const med = e.store.quantileOf(vc.counts, vc.total, 0.5);
+      const bucket = med === med ? e.store.bucketOf(med) : Math.floor(e.store.buckets / 2);
+      e.hoverExemplar = null;
+      e.hover = { col: nextCol, bucket };
+      e.pointer = { x: e.toPx(vc.time + vc.span / 2), y: e.toPy(med === med ? med : e.store.edges[bucket]) };
+      props.sync?._setCursor(vc.time + vc.span / 2, activeSyncId);
+      invalidateOverlay();
+    }
+  };
+
   const label = () => {
     plotFrame();
     const s = props.data;
@@ -157,22 +244,22 @@ export function Heatmap(props: HeatmapProps) {
           draw={(cx, size) => {
             plotFrame();
             const t = theme();
-            const c = cx as unknown as Ctx2D;
+            const r = ramp();
+            const c = asCtx2D(cx);
             const font = fontOf(t);
             c.font = font;
             e.measure = (s) => measureCached(c, font, s);
             e.unit = props.unit ?? "ms";
             e.timeZone = props.timeZone ?? "local";
             e.fontSize = t.fontSize;
-            e.percentiles = qs();
-            e.ramp = heatRamp(isDark(t), props.ramp);
+            e.percentiles = [...qs()];
+            e.ramp = r;
             e.showExemplars = props.exemplars ?? true;
             const [x0, x1] = viewRange();
             untracked(() => {
               e.setSize(size.width, size.height);
               e.update(x0, x1);
               renderHeatmap(c, e, t, PATH);
-              overlayFrame.update((n) => n + 1);
             });
           }}
         />
@@ -181,15 +268,22 @@ export function Heatmap(props: HeatmapProps) {
           testID={props.testID ? `${props.testID}-plot` : undefined}
           role="image"
           accessibilityLabel={label()}
-          onStartShouldSetResponder={() => !!props.onExemplarClick}
+          accessibilityHint="Left and right arrows step through exemplars or columns, Enter opens an exemplar, Escape clears"
+          focusable
+          ref={(r) => (plotRef = r)}
+          captureKeys={KEYS}
+          onKeyDown={onKeyDown}
+          onStartShouldSetResponder={() => true}
           onResponderGrant={onGrant}
           onResponderRelease={onRelease}
           onResponderTerminate={() => (tap = null)}
           onMouseMove={onMouseMove}
           onMouseLeave={onMouseLeave}
-          draw={(cx) => {
+          draw={(cx, size) => {
             overlayFrame();
-            renderHeatmapOverlay(cx as unknown as Ctx2D, e, untracked(theme));
+            const c = asCtx2D(cx);
+            const t = e.width !== size.width || e.height !== size.height ? prepare(c, size.width, size.height) : untracked(theme);
+            renderHeatmapOverlay(c, e, t);
           }}
         />
       </View>
@@ -198,13 +292,13 @@ export function Heatmap(props: HeatmapProps) {
           <View class="flex-row items-center" style={{ gap: 4 }}>
             <Text class="text-xs text-muted-foreground">fewer</Text>
             <View class="flex-row" style={{ borderRadius: 2, overflow: "hidden" }}>
-              <Each of={heatRamp(isDark(theme()), props.ramp).filter((_, i) => i % 3 === 0)}>
+              <Each of={legendRamp()}>
                 {(c) => <View style={{ width: 8, height: 8, backgroundColor: c() }} />}
               </Each>
             </View>
             <Text class="text-xs text-muted-foreground">more</Text>
           </View>
-          <Each of={qs()}>
+          <Each of={[...qs()]}>
             {(q, i) => (
               <View class="flex-row items-center" style={{ gap: 6 }}>
                 <View style={{ width: 10, height: 3, borderRadius: 1.5, backgroundColor: PERCENTILE_COLORS[i() % PERCENTILE_COLORS.length] }} />

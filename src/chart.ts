@@ -28,21 +28,21 @@ export interface ChartOptions {
   fontSize: number;
 }
 
-export const DEFAULT_CHART_OPTIONS: ChartOptions = {
+export const DEFAULT_CHART_OPTIONS: ChartOptions = Object.freeze({
   unit: "short",
-  y2: {},
+  y2: Object.freeze({}),
   yMin: null,
   yMax: null,
   softMin: undefined,
   softMax: undefined,
   window: 0,
   timeZone: "local",
-  thresholds: [],
-  annotations: [],
+  thresholds: Object.freeze([]) as unknown as Threshold[],
+  annotations: Object.freeze([]) as unknown as Annotation[],
   xTickGap: 90,
   yTickGap: 34,
   fontSize: 11,
-};
+});
 
 export interface Rect {
   left: number;
@@ -57,7 +57,12 @@ const MIN_SPAN = 1;
 export class ChartEngine {
   store: SeriesStore | null = null;
   series: ResolvedSeries[] = [];
-  options: ChartOptions = { ...DEFAULT_CHART_OPTIONS };
+  options: ChartOptions = {
+    ...DEFAULT_CHART_OPTIONS,
+    y2: { ...DEFAULT_CHART_OPTIONS.y2 },
+    thresholds: [...DEFAULT_CHART_OPTIONS.thresholds],
+    annotations: [...DEFAULT_CHART_OPTIONS.annotations],
+  };
 
   width = 0;
   height = 0;
@@ -86,6 +91,8 @@ export class ChartEngine {
 
   /** The cursor's x in points (null: none), and the sample under it. */
   cursorPx: number | null = null;
+  /** Time-anchored cursor (synced chart or keyboard step), so resize/live updates don't drift it. */
+  cursorTime: number | null = null;
   cursorIndex = -1;
   /** The drag-to-zoom box, from and to x in points. */
   selection: { from: number; to: number } | null = null;
@@ -127,7 +134,11 @@ export class ChartEngine {
   }
 
   setOptions(o: Partial<ChartOptions>) {
-    this.options = { ...this.options, ...o };
+    this.options = {
+      ...this.options,
+      ...o,
+      y2: o.y2 ? { ...o.y2 } : this.options.y2,
+    };
     this.yCacheKey = "";
   }
 
@@ -226,12 +237,13 @@ export class ChartEngine {
   private autoY(height: number) {
     const o = this.options;
     const st = this.store;
-    const key = `${st?.version}|${this.x0}|${this.x1}|${height}|${this.series.map((s) => (s.show ? 1 : 0)).join("")}`;
+    const a = o.y2;
+    const th = o.thresholds.map((t) => `${t.axis ?? "l"}:${t.value}`).join(",");
+    const key = `${st?.version}|${this.x0}|${this.x1}|${height}|${this.hasY2 ? 1 : 0}|${o.yMin}|${o.yMax}|${o.softMin}|${o.softMax}|${a.min}|${a.max}|${a.softMin}|${a.softMax}|${th}|${this.series.map((s) => (s.show ? (s.axis === "right" ? "R" : "L") : "0")).join("")}`;
     if (key === this.yCacheKey) return;
     this.yCacheKey = key;
     [this.y0, this.y1] = this.scaleAxis("left", height, o.yMin, o.yMax, o.softMin, o.softMax);
     if (this.hasY2) {
-      const a = o.y2;
       [this.y20, this.y21] = this.scaleAxis("right", height, a.min ?? null, a.max ?? null, a.softMin, a.softMax);
     }
   }
@@ -260,31 +272,40 @@ export class ChartEngine {
         if (b > hi) hi = b;
       }
     }
-    for (const t of this.options.thresholds) {
-      if ((t.axis ?? "left") !== axis) continue;
-      // Thresholds near the data stay in view; far ones don't squash it.
-      if (lo <= hi && t.value >= lo - (hi - lo) * 0.5 && t.value <= hi + (hi - lo) * 0.5) {
-        lo = Math.min(lo, t.value);
-        hi = Math.max(hi, t.value);
+    if (lo <= hi) {
+      // Thresholds near the data stay in view; far ones don't squash it (checked against initial data bounds).
+      const dataLo = lo;
+      const dataHi = hi;
+      const margin = dataHi > dataLo ? (dataHi - dataLo) * 0.5 : dataLo === 0 ? 1 : Math.abs(dataLo) * 0.5;
+      for (const t of this.options.thresholds) {
+        if ((t.axis ?? "left") !== axis) continue;
+        if (t.value >= dataLo - margin && t.value <= dataHi + margin) {
+          if (t.value < lo) lo = t.value;
+          if (t.value > hi) hi = t.value;
+        }
       }
     }
     if (min !== null) lo = min;
     if (max !== null) hi = max;
     const [a, b] = niceRange(lo, hi, height, min ?? softMin, max ?? softMax);
-    const y0 = min ?? a;
+    let y0 = min ?? a;
     let y1 = max ?? b;
-    if (!(y1 > y0)) y1 = y0 + 1;
+    if (!(y1 > y0)) {
+      if (max !== null && min === null) y0 = y1 - 1;
+      else y1 = y0 + 1;
+    }
     return [y0, y1];
   }
 
   // ---- Coordinates
 
   toPx(x: number) {
-    return this.plot.left + ((x - this.x0) / (this.x1 - this.x0)) * this.plot.width;
+    const span = this.x1 - this.x0;
+    return span === 0 ? this.plot.left : this.plot.left + ((x - this.x0) / span) * this.plot.width;
   }
 
   fromPx(px: number) {
-    return this.x0 + ((px - this.plot.left) / this.plot.width) * (this.x1 - this.x0);
+    return this.plot.width === 0 ? this.x0 : this.x0 + ((px - this.plot.left) / this.plot.width) * (this.x1 - this.x0);
   }
 
   /** Where value `v` of an axis (the left one by default) sits, in points from the top. */
@@ -329,6 +350,7 @@ export class ChartEngine {
 
   /** Pans by `dx` points (positive moves the data right, showing earlier times). */
   panBy(dx: number) {
+    if (!(this.plot.width > 0)) return;
     const dt = (dx / this.plot.width) * (this.x1 - this.x0);
     this.clampAndSet(this.x0 - dt, this.x1 - dt);
   }
@@ -383,6 +405,7 @@ export class ChartEngine {
 
   /** Puts the cursor at `px` (null: none); true when the sample under it changed. */
   setCursor(px: number | null): boolean {
+    this.cursorTime = null;
     this.cursorPx = px;
     const before = this.cursorIndex;
     this.updateCursor();
@@ -391,12 +414,25 @@ export class ChartEngine {
 
   /** Puts the cursor at time `x` (a synced chart's cursor), or none. */
   setCursorTime(x: number | null): boolean {
-    return this.setCursor(x === null ? null : this.toPx(x));
+    this.cursorTime = x;
+    this.cursorPx = x === null ? null : this.plot.width > 0 ? this.toPx(x) : null;
+    const before = this.cursorIndex;
+    this.updateCursor();
+    return this.cursorIndex !== before;
   }
 
   private updateCursor() {
     const st = this.store;
-    if (this.cursorPx === null || !st || st.length() === 0) {
+    if (!st || st.length() === 0) {
+      this.cursorIndex = -1;
+      return;
+    }
+    if (this.cursorTime !== null) {
+      if (this.plot.width > 0) this.cursorPx = this.toPx(this.cursorTime);
+      this.cursorIndex = st.nearest(this.cursorTime);
+      return;
+    }
+    if (this.cursorPx === null) {
       this.cursorIndex = -1;
       return;
     }
@@ -416,6 +452,7 @@ export class ChartEngine {
       const span = this.x1 - this.x0;
       this.setXRange(x - span / 2, x + span / 2, false);
     }
+    this.cursorTime = x;
     this.cursorPx = this.toPx(x);
     this.cursorIndex = i;
   }
@@ -433,6 +470,7 @@ export class ChartEngine {
     const st = this.store;
     if (!st || st.length() === 0) return null;
     if (i < 0) i = st.length() - 1;
+    if (i >= st.length()) return null;
     return {
       index: i,
       time: st.x(i),

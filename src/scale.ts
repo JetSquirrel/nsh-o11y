@@ -57,6 +57,7 @@ function make(p: Parts, tz: TimeZone): number {
 
 /** How a time reads at a tick step: finer steps show finer parts. */
 export function formatTime(t: number, step: number, tz: TimeZone = "local"): string {
+  if (!isFinite(t)) return "–";
   const p = parts(t, tz);
   if (step < SECOND) return `${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}.${pad(p.ms, 3)}`;
   if (step < MINUTE) return `${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}`;
@@ -72,6 +73,7 @@ export function formatTime(t: number, step: number, tz: TimeZone = "local"): str
 
 /** A time in full, for the cursor's readout. */
 export function formatTimeFull(t: number, span: number, tz: TimeZone = "local"): string {
+  if (!isFinite(t)) return "–";
   const p = parts(t, tz);
   const date = `${p.y}-${pad(p.mo + 1)}-${pad(p.d)}`;
   const time = `${pad(p.h)}:${pad(p.mi)}:${pad(p.s)}`;
@@ -81,13 +83,28 @@ export function formatTimeFull(t: number, span: number, tz: TimeZone = "local"):
 /** Time ticks over [t0, t1] at least `minGap` points apart along `width` points. */
 export function timeTicks(t0: number, t1: number, width: number, minGap = 80, tz: TimeZone = "local"): { step: number; ticks: Tick[] } {
   const span = t1 - t0;
-  if (!(span > 0) || !(width > 0)) return { step: 0, ticks: [] };
+  if (!(span > 0) || !(width > 0) || !isFinite(t0) || !isFinite(t1)) return { step: 0, ticks: [] };
   const want = (span * minGap) / width;
   const ticks: Tick[] = [];
   if (want > TIME_STEPS[TIME_STEPS.length - 1]) {
     // Months or years: walk the calendar.
-    const months = want > YEAR ? Math.ceil(want / YEAR) * 12 : want > 6 * MONTH ? 12 : want > 3 * MONTH ? 6 : want > MONTH ? 3 : 1;
     const p = parts(t0, tz);
+    if (want > YEAR) {
+      const rawY = want / YEAR;
+      const p10 = Math.pow(10, Math.floor(Math.log10(rawY)));
+      const f = rawY / p10;
+      const years = Math.max(1, (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p10);
+      let y = Math.floor(p.y / years) * years;
+      const step = years * YEAR;
+      for (let guard = 0; guard < 500; guard++) {
+        const t = make({ y, mo: 0, d: 1, h: 0, mi: 0, s: 0, ms: 0 }, tz);
+        if (t > t1) break;
+        if (t >= t0) ticks.push({ value: t, label: formatTime(t, step, tz) });
+        y += years;
+      }
+      return { step, ticks };
+    }
+    const months = want > 6 * MONTH ? 12 : want > 3 * MONTH ? 6 : want > MONTH ? 3 : 1;
     // From the first month on the step at or before t0; the walk skips what comes before t0.
     let mo = Math.floor(p.mo / months) * months;
     for (let guard = 0; guard < 500; guard++) {
@@ -105,6 +122,18 @@ export function timeTicks(t0: number, t1: number, width: number, minGap = 80, tz
       break;
     }
   }
+  // Calendar stepping for local hours/days keeps ticks aligned to wall-clock boundaries across DST.
+  const advance = (t: number): number => {
+    if (tz === "local" && step >= HOUR) {
+      const p = parts(t, tz);
+      const next =
+        step >= DAY
+          ? make({ ...p, d: p.d + step / DAY, h: 0, mi: 0, s: 0, ms: 0 }, tz)
+          : make({ ...p, h: p.h + step / HOUR, mi: 0, s: 0, ms: 0 }, tz);
+      if (next > t) return next;
+    }
+    return t + step;
+  };
   // Align to the step in the time zone: whole hours, days start at midnight.
   let start: number;
   if (step < HOUR || tz === "utc") {
@@ -117,12 +146,11 @@ export function timeTicks(t0: number, t1: number, width: number, minGap = 80, tz
       const hours = step / HOUR;
       start = make({ ...p, h: Math.floor(p.h / hours) * hours, mi: 0, s: 0, ms: 0 }, tz);
     } else start = make({ ...p, h: 0, mi: 0, s: 0, ms: 0 }, tz);
-    while (start < t0) start = step >= DAY ? make({ ...parts(start, tz), d: parts(start, tz).d + step / DAY }, tz) : start + step;
+    for (let guard = 0; start < t0 && guard < 100; guard++) start = advance(start);
   }
   for (let t = start, guard = 0; t <= t1 && guard < 1000; guard++) {
     ticks.push({ value: t, label: formatTime(t, step, tz) });
-    // Days step on the calendar, so daylight saving time keeps ticks at midnight.
-    t = step >= DAY && tz === "local" ? make({ ...parts(t, tz), d: parts(t, tz).d + step / DAY }, tz) : t + step;
+    t = advance(t);
   }
   return { step, ticks };
 }
@@ -174,6 +202,7 @@ export function niceRange(lo: number, hi: number, height: number, softMin?: numb
     lo -= pad;
     hi += pad;
     if (softMin !== undefined && lo < softMin && hi > softMin) lo = softMin;
+    if (softMax !== undefined && hi > softMax && lo < softMax) hi = softMax;
   }
   const step = niceStep(((hi - lo) * 32) / Math.max(40, height));
   const nlo = Math.floor(lo / step) * step;
@@ -200,7 +229,9 @@ export type Unit =
 /** Digits after the point that tell values `step` apart. */
 function decimalsFor(step: number) {
   if (!(step > 0) || !isFinite(step)) return 2;
-  return Math.max(0, Math.min(6, -Math.floor(Math.log10(step) + 1e-9) + (step / Math.pow(10, Math.floor(Math.log10(step))) === 2.5 ? 1 : 0)));
+  const exp = Math.floor(Math.log10(step) + 1e-9);
+  const mantissa = step / Math.pow(10, exp);
+  return Math.max(0, Math.min(6, -exp + (Math.abs(mantissa - 2.5) < 1e-6 ? 1 : 0)));
 }
 
 function trimZeros(s: string) {
@@ -250,6 +281,7 @@ function duration(v: number, unit: "ns" | "ms" | "s", step?: number): string {
 export function formatValue(v: number, unit: Unit = "short", step?: number): string {
   if (v !== v) return "–";
   if (typeof unit === "function") return unit(v);
+  if (!isFinite(v)) return v > 0 ? "∞" : "−∞";
   switch (unit) {
     case "none":
       return fixed(v, step !== undefined ? decimalsFor(step) : Math.abs(v) >= 100 ? 0 : 2);

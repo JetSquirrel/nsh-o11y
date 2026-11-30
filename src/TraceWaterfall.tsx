@@ -10,7 +10,6 @@
  */
 import {
   Canvas,
-  Path2D,
   View,
   cleanup,
   computed,
@@ -26,9 +25,9 @@ import {
 } from "nsh";
 import { fontOf, measureCached, type Ctx2D } from "./render";
 import { formatValue } from "./scale";
-import { resolveTheme } from "./theme";
 import { TraceModel, type Span } from "./traces";
 import type { ChartColors, ChartTheme } from "./types";
+import { PATH, asCtx2D, createDoubleTap, createInputMode, useFrameScheduler, useTheme } from "./ui-utils";
 import { renderWaterfall, renderWaterfallOverlay, WaterfallEngine } from "./waterfall";
 
 export interface TraceWaterfallProps {
@@ -57,58 +56,88 @@ export interface TraceWaterfallProps {
   accessibilityLabel?: string;
 }
 
-const PATH = (d: string) => new Path2D(d);
 const KEYS = ["up", "down", "left", "right", "0", "escape", "enter", "space"] as const;
-const DOUBLE_CLICK_MS = 350;
 
 export function TraceWaterfall(props: TraceWaterfallProps) {
   const e = new WaterfallEngine();
-  const plotFrame = signal(0);
-  const overlayFrame = signal(0);
+  const { plotFrame, overlayFrame, invalidatePlot: redraw, invalidateOverlay: redrawOverlay } = useFrameScheduler();
   const collapsed = signal<ReadonlySet<string>>(new Set(props.collapsed ?? []));
-  const selectedId = signal<string | null>(null);
+  const localSelectedId = signal<string | null>(null);
+  const activeSelectedId = () => (props.selected !== undefined ? props.selected : localSelectedId());
   let gesture: { origin: number; originY: number; startX: number; startY: number; mode: "pending" | "select" | "pan" | "scroll" | "mini"; last: number; lastY: number } | null = null;
-  let lastTap = 0;
+  const doubleTap = createDoubleTap();
+  const inputMode = createInputMode();
   // The plot canvas: a press gives it the keyboard, as Tab would.
   let plotRef: ViewRef | undefined;
-  let lastHover = 0;
   // The selection (or the trace) changed since the rows were last laid out: scroll it into view then.
   let revealPending = false;
+  let hasModel = false;
+  let lastPalette: readonly string[] | undefined;
 
-  const theme = computed<ChartTheme>(() => resolveTheme(props.colors, props.fontFamily, props.fontSize));
+  const theme = useTheme(props);
   const model = computed<TraceModel>(() => {
     const s = props.spans;
-    return s instanceof TraceModel ? s : untracked(() => new TraceModel(s as Span[]));
+    return s instanceof TraceModel ? s : untracked(() => new TraceModel(s));
   });
   const rows = computed(() => model().rows(collapsed()));
 
-  const redraw = () => plotFrame.update((n) => n + 1);
-  const redrawOverlay = () => overlayFrame.update((n) => n + 1);
-
-  // A new trace: zoomed out, at the top, the selection revealed once laid out.
+  // A new trace: zoomed out, at the top, collapsed set reset, selection revealed once laid out.
   effect(() => {
     const m = model();
     untracked(() => {
       e.zoomed = false;
-      e.setModel(m, theme().palette);
+      lastPalette = theme().palette;
+      e.setModel(m, lastPalette);
       e.scrollY = 0;
+      if (hasModel) collapsed.set(new Set(props.collapsed ?? []));
+      hasModel = true;
       revealPending = true;
       redraw();
     });
   });
+
   // A new palette (light and dark, or `colors`): only the services' colors change, the view stays.
   effect(() => {
     const palette = theme().palette;
+    if (palette === lastPalette) return;
+    lastPalette = palette;
     untracked(() => {
       e.setPalette(palette);
       redraw();
     });
   });
+
+  // Unfold ancestors whenever the active selection (controlled or uncontrolled) changes.
+  effect(() => {
+    const id = activeSelectedId();
+    const m = model();
+    untracked(() => {
+      if (id) {
+        const span = m.span(id);
+        const open = new Set(collapsed());
+        let changed = false;
+        for (let p = span ? m.parent(span) : undefined; p; p = m.parent(p)) {
+          if (open.delete(p.spanId)) changed = true;
+        }
+        revealPending = true;
+        if (changed) {
+          collapsed.set(open);
+          return;
+        }
+      }
+      const r = rows();
+      e.selected = id ? r.findIndex((row) => row.span.spanId === id) : -1;
+      if (e.selected >= 0 && revealPending) e.reveal(e.selected);
+      revealPending = false;
+      redraw();
+    });
+  });
+
   effect(() => {
     const r = rows();
     untracked(() => {
       e.setRows(r);
-      const id = selectedId();
+      const id = activeSelectedId();
       e.selected = id ? r.findIndex((row) => row.span.spanId === id) : -1;
       // Scroll to the selection only when it or the trace is new: folding a span keeps the view where it is.
       if (revealPending && e.selected >= 0) e.reveal(e.selected);
@@ -116,6 +145,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
       redraw();
     });
   });
+
   effect(() => {
     e.options = {
       rowHeight: props.rowHeight ?? 22,
@@ -125,32 +155,10 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
     };
     untracked(redraw);
   });
-  // Controlled selection.
-  effect(() => {
-    const id = props.selected;
-    if (id === undefined) return;
-    untracked(() => setSelected(id, false));
-  });
 
-  function setSelected(id: string | null, notify = true) {
-    // Set first: unfolding below lays the rows out again, and that reads which row is selected.
-    selectedId.set(id);
-    if (id) {
-      // Unfold the ancestors so the row shows.
-      const m = untracked(model);
-      const open = new Set(untracked(collapsed));
-      let changed = false;
-      for (let p = m.span(id) && m.parent(m.span(id)!); p; p = m.parent(p)) if (open.delete(p.spanId)) changed = true;
-      if (changed) {
-        revealPending = true;
-        collapsed.set(open);
-      }
-    }
-    const r = untracked(rows);
-    e.selected = id ? r.findIndex((row) => row.span.spanId === id) : -1;
-    if (e.selected >= 0) e.reveal(e.selected);
-    redraw();
-    if (notify) props.onSelect?.(id ? untracked(model).span(id) ?? null : null);
+  function requestSelect(id: string | null) {
+    if (props.selected === undefined) localSelectedId.set(id);
+    props.onSelect?.(id ? untracked(model).span(id) ?? null : null);
   }
 
   const toggle = (i: number) => {
@@ -183,7 +191,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
     const x = ev.pageX - g.origin;
     const y = ev.pageY - g.originY;
     if (g.mode === "pending" && (Math.abs(x - g.startX) > 4 || Math.abs(y - g.startY) > 4)) {
-      const touch = Date.now() - lastHover > 1500;
+      const touch = inputMode.isTouch(ev);
       // On the overview, any drag (mouse or finger) brushes a range to zoom to.
       if (e.inMinimap(g.startX, g.startY)) g.mode = "mini";
       else if (touch) g.mode = Math.abs(y - g.startY) > Math.abs(x - g.startX) ? "scroll" : "pan";
@@ -212,35 +220,33 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
     if (!g) return;
     if (g.mode === "select" || g.mode === "mini") {
       const r = g.mode === "mini" ? e.endMiniSelection() : e.endSelection();
-      if (r) e.setView(r[0], r[1]);
-      redraw();
+      if (r) {
+        e.setView(r[0], r[1]);
+        redraw();
+      } else redrawOverlay();
       return;
     }
     if (g.mode !== "pending") return;
     const x = ev.pageX - g.origin;
     const y = ev.pageY - g.originY;
-    const now = Date.now();
-    const twice = now - lastTap < DOUBLE_CLICK_MS;
-    // A tap on the overview moves the range in view there; two zoom back out.
+    const twice = doubleTap.tap(x, y);
+    // A tap on the overview moves the range in view there; two nearby zoom back out.
     if (e.inMinimap(x, y)) {
-      lastTap = twice ? 0 : now;
       if (twice) e.reset();
       else if (e.zoomed) e.centerAt(x);
       redraw();
       return;
     }
     if (twice && e.inTimeline(x, y)) {
-      lastTap = 0;
       e.reset();
       redraw();
       return;
     }
-    lastTap = now;
     const i = e.rowAt(y);
     if (i < 0) return;
     const t = e.toggleAt(i);
     if (t && x >= t[0] && x <= t[1]) toggle(i);
-    else setSelected(e.rows[i].span.spanId === selectedId() ? null : e.rows[i].span.spanId);
+    else requestSelect(e.rows[i].span.spanId === untracked(activeSelectedId) ? null : e.rows[i].span.spanId);
   };
   const onTerminate = () => {
     gesture = null;
@@ -263,14 +269,15 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
   };
 
   const onMouseMove = (ev: MouseEvent) => {
-    lastHover = Date.now();
+    inputMode.onMouse();
     if (gesture) return;
+    const prev = e.hover;
     e.pointer = { x: ev.position.x, y: ev.position.y };
     e.hover = e.rowAt(ev.position.y);
-    redrawOverlay();
+    if (e.hover >= 0 || prev >= 0) redrawOverlay();
   };
   const onMouseLeave = () => {
-    if (gesture) return;
+    if (gesture || e.hover < 0) return;
     e.hover = -1;
     redrawOverlay();
   };
@@ -282,18 +289,18 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
       case "ArrowDown":
       case "ArrowUp": {
         const n = Math.max(0, Math.min(r.length - 1, i < 0 ? 0 : i + (ev.key === "ArrowDown" ? 1 : -1)));
-        if (r[n]) setSelected(r[n].span.spanId);
+        if (r[n]) requestSelect(r[n].span.spanId);
         return;
       }
       case "ArrowRight":
         if (i >= 0 && r[i].collapsed) toggle(i);
-        else if (i >= 0 && r[i].children && r[i + 1]) setSelected(r[i + 1].span.spanId);
+        else if (i >= 0 && r[i].children && r[i + 1]) requestSelect(r[i + 1].span.spanId);
         return;
       case "ArrowLeft":
         if (i >= 0 && r[i].children && !r[i].collapsed) toggle(i);
         else if (i >= 0) {
           const p = untracked(model).parent(r[i].span);
-          if (p) setSelected(p.spanId);
+          if (p) requestSelect(p.spanId);
         }
         return;
       case "Enter":
@@ -305,7 +312,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
         redraw();
         return;
       case "Escape":
-        setSelected(null);
+        requestSelect(null);
         return;
     }
   };
@@ -313,7 +320,8 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
   const label = () => {
     const m = model();
     const base = props.accessibilityLabel ?? "Trace waterfall";
-    const sel = selectedId() ? m.span(selectedId()!) : undefined;
+    const id = activeSelectedId();
+    const sel = id ? m.span(id) : undefined;
     const head = `${base}: ${m.spans.length} spans across ${m.services.length} services, ${formatValue(m.duration, "ms")}`;
     return sel ? `${head}. Selected: ${sel.name}, ${sel.service}, ${formatValue(sel.duration, "ms")}${sel.status === "error" ? ", error" : ""}` : head;
   };
@@ -332,6 +340,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
 
   cleanup(() => {
     gesture = null;
+    plotRef = undefined;
   });
 
   return (
@@ -342,9 +351,9 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
           plotFrame();
           const t = theme();
           untracked(() => {
-            prepare(cx as unknown as Ctx2D, size.width, size.height, t);
-            renderWaterfall(cx as unknown as Ctx2D, e, t, PATH);
-            redrawOverlay();
+            const c = asCtx2D(cx);
+            prepare(c, size.width, size.height, t);
+            renderWaterfall(c, e, t, PATH);
           });
         }}
       />
@@ -371,8 +380,9 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
         draw={(cx, size) => {
           overlayFrame();
           const t = untracked(theme);
-          prepare(cx as unknown as Ctx2D, size.width, size.height, t);
-          renderWaterfallOverlay(cx as unknown as Ctx2D, e, t);
+          const c = asCtx2D(cx);
+          prepare(c, size.width, size.height, t);
+          renderWaterfallOverlay(c, e, t);
         }}
       />
     </View>

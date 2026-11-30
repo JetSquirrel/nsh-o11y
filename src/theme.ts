@@ -3,7 +3,7 @@
  * current color scheme, overridden by a component's `colors`.
  */
 import { colorScheme, token } from "nsh";
-import { PALETTE_DARK, PALETTE_LIGHT, withAlpha } from "./palette";
+import { PALETTE_DARK, PALETTE_LIGHT, parseHex, withAlpha } from "./palette";
 import type { ChartColors, ChartTheme } from "./types";
 
 /** Call inside a `computed`: it reads the color scheme and the theme tokens. */
@@ -32,17 +32,13 @@ export function isDark(theme: ChartTheme) {
   return luminance(theme.surface) < 0.4;
 }
 
-/** Relative luminance of a #rgb / #rrggbb color, 0 to 1 (0.5 for anything else). */
+/** Relative luminance of a #rgb / #rgba / #rrggbb / #rrggbbaa color, 0 to 1 (0.5 for anything else). */
 export function luminance(color: string) {
-  let h = color.trim();
-  if (!h.startsWith("#")) return 0.5;
-  h = h.slice(1);
-  if (h.length === 3 || h.length === 4) h = h.slice(0, 3).split("").map((c) => c + c).join("");
-  h = h.slice(0, 6);
-  if (h.length !== 6) return 0.5;
-  const ch = (i: number) => {
-    const v = parseInt(h.slice(i, i + 2), 16) / 255;
-    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  const p = parseHex(color);
+  if (!p) return 0.5;
+  const ch = (v: number) => {
+    const n = v / 255;
+    return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
   };
-  return 0.2126 * ch(0) + 0.7152 * ch(2) + 0.0722 * ch(4);
+  return 0.2126 * ch(p.r) + 0.7152 * ch(p.g) + 0.0722 * ch(p.b);
 }
