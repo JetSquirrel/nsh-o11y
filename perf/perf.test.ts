@@ -8,14 +8,13 @@ import { OffscreenCanvas, Path2D } from "nsh";
 import { describe, expect, test } from "nsh/test";
 import * as native from "nsh-o11y/native";
 import { ChartEngine } from "../src/chart";
-import { setNativeBackend, createTimeSeries, type NativeBackend, type WritableSeriesStore } from "../src/native";
+import { setNativeBackend, createTimeSeries, type WritableSeriesStore } from "../src/native";
 import { PALETTE_LIGHT } from "../src/palette";
 import { renderOverlay, renderPlot, type Ctx2D } from "../src/render";
 import type { ChartTheme } from "../src/types";
 import { randomWalkChunks } from "../example/data";
 
-const backend = native as unknown as NativeBackend;
-setNativeBackend(backend);
+setNativeBackend(native);
 
 const THEME: ChartTheme = {
   background: "#ffffff", text: "#111111", muted: "#666666", grid: "#00000022", cursor: "#00000088",

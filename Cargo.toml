@@ -20,7 +20,7 @@ include = ["/Cargo.toml", "/nsh.json", "/README.md", "/LICENSE", "/src/**/*.ts",
 path = "native/src/lib.rs"
 
 [dependencies]
-nsh-core = "0.7.0"
+nsh-core = "0.8.1"
 
 [profile.dev]
 # Tracing runs every frame: even debug builds need it optimized (matches .cargo/config.toml).

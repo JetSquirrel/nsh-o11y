@@ -258,18 +258,29 @@ const V2_13: Record<string, number> = {
 
 /** A CPU profile of the checkout service as folded stacks (`a;b;c count` per line), `samples` in all. */
 export function checkoutProfile(seed = 3, samples = 20_000, version: "v2.14" | "v2.13" = "v2.14"): string {
-  const w = (f: Frame) => (version === "v2.13" ? V2_13[f.name] ?? f.weight : f.weight);
+  // Each sample walks the same weighted tree. Compute the weights and totals once per profile.
+  type Level = { total: number; choices: WeightedFrame[] };
+  type WeightedFrame = { name: string; weight: number; children?: Level };
+  const prepare = (frames: Frame[]): Level => {
+    const choices = frames.map((f) => ({
+      name: f.name,
+      weight: version === "v2.13" ? V2_13[f.name] ?? f.weight : f.weight,
+      children: f.children?.length ? prepare(f.children) : undefined,
+    }));
+    return { total: choices.reduce((sum, f) => sum + f.weight, 0), choices };
+  };
+  const program = prepare(PROGRAM);
   const r = rng(seed);
   const counts = new Map<string, number>();
   for (let i = 0; i < samples; i++) {
-    let level: Frame[] | undefined = PROGRAM;
+    let level: Level | undefined = program;
     const frames: string[] = [];
-    while (level && level.length) {
-      const total = level.reduce((a, f) => a + w(f), 0);
-      let x = r() * total;
-      let node: Frame = level[level.length - 1];
-      for (const f of level) {
-        x -= w(f);
+    while (level) {
+      const choices: WeightedFrame[] = level.choices;
+      let x = r() * level.total;
+      let node: WeightedFrame = choices[choices.length - 1];
+      for (const f of choices) {
+        x -= f.weight;
         if (x <= 0) {
           node = f;
           break;

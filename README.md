@@ -35,11 +35,13 @@ draws on NSH's native `<Canvas>`, so it runs on every NSH platform, and ships as
 
 ## Use
 
-Add it to an NSH app (0.7 or later) from crates.io:
+This checkout supports NSH 0.8.1 and later 0.8 releases. Run the following command from an app next to your checkout.
 
 ```sh
-nsh add nsh-o11y
+nsh add --path ../nsh-o11y
 ```
+
+For NSH 0.7, install the published release with `nsh add nsh-o11y@0.1.0`.
 
 ```tsx
 import { mount, View } from "nsh";
@@ -267,8 +269,8 @@ recursion counted once. In the example, the Sandwich view shows the function pic
 
 ```ts
 import * as native from "nsh-o11y/native";
-import { setNativeBackend, type NativeBackend } from "nsh-o11y";
-setNativeBackend(native as unknown as NativeBackend);
+import { setNativeBackend } from "nsh-o11y";
+setNativeBackend(native);
 ```
 
 Stores made after that keep their samples in Rust (`native/src/lod.rs`), with the same pyramid and tracer step
@@ -428,7 +430,8 @@ nsh run example                 # the dashboard, TypeScript store
 nsh run perf                    # the dashboard, Rust store (builds the crate), up to 50M samples
 nsh check example               # type check
 nsh test example                # headless: store vs brute force, engine, scales, rendering, UI
-nsh test example/screenshot.test.tsx example/dark.test.tsx --target windows   # pictures, light and dark, in bench/results
+nsh test example/screenshot.test.tsx --target windows   # light screenshots in bench/results
+nsh test example/dark.test.tsx --target windows         # dark screenshots in bench/results
 nsh test perf                   # TypeScript vs Rust, and their paths compared
 nsh test perf/telemetry.test.ts # logs, traces, profiles and heatmaps in QuickJS
 cargo test                      # the Rust crate on its own

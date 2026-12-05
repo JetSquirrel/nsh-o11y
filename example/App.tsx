@@ -227,9 +227,11 @@ function App() {
     return logSource.recent(500).find((tr) => tr.traceId !== id && tr.spans.every((s) => s.status !== "error") && tr.spans.some((s) => !s.parentId && s.name === route));
   });
 
-  // ---- A CPU profile.
-  const profile = profileFromFolded(checkoutProfile());
-  const top = topFunctions(profile, 14);
+  // ---- CPU profiles are built when the Profiles tab first needs them.
+  let currentProfile: ReturnType<typeof profileFromFolded> | undefined;
+  const profile = () => (currentProfile ??= profileFromFolded(checkoutProfile()));
+  let topEntries: ReturnType<typeof topFunctions> | undefined;
+  const top = () => (topEntries ??= topFunctions(profile(), 14));
   const highlight = signal("");
   // The release before, for a diff: made the first time it is asked for.
   const compare = signal(false);
@@ -254,7 +256,10 @@ function App() {
     });
     if (id === loadId) loading.set(false);
   };
-  loadBig(1_000_000);
+  // Let the dashboard mount before generating the first chunk of the sample series.
+  requestAnimationFrame(() => {
+    if (loadId === 0) void loadBig(size());
+  });
   const bigChart = createChartController();
 
   const sync = createChartSync();
@@ -451,7 +456,7 @@ function App() {
       <Panel>
         <View class="flex-row items-center" style={{ gap: 8, marginBottom: 6 }}>
           <Text class="text-sm font-medium text-foreground" style={{ flex: 1 }}>
-            {`CPU profile · v2.14 · ${profile.value.toLocaleString()} samples`}
+            {`CPU profile · v2.14 · ${profile().value.toLocaleString()} samples`}
           </Text>
           <Button label="Flame graph" active={!sandwich()} onPress={() => sandwich.set(false)} testID="view-flame" />
           <Button label="Sandwich" active={sandwich()} onPress={() => sandwich.set(true)} testID="view-sandwich" />
@@ -465,11 +470,11 @@ function App() {
           )}
         </View>
         {sandwich() ? (
-          <SandwichView testID="sandwich" profile={profile} fn={highlight() || top[0].name} style={{ flex: 1 }} />
+          <SandwichView testID="sandwich" profile={profile()} fn={highlight() || top()[0].name} style={{ flex: 1 }} />
         ) : (
           <FlameGraph
             testID="flame"
-            profile={profile}
+            profile={profile()}
             baseline={compare() ? baseline() : undefined}
             highlight={highlight()}
             style={{ flex: 1 }}
@@ -488,7 +493,7 @@ function App() {
             total
           </Text>
         </View>
-        <Each of={top}>
+        <Each of={top()}>
           {(f, i) => (
             <View
               role="button"
@@ -502,10 +507,10 @@ function App() {
                 {f().name}
               </Text>
               <Text class="text-xs text-foreground" style={{ width: 52, textAlign: "right", fontVariant: ["tabular-nums"] }}>
-                {`${((f().self / profile.value) * 100).toFixed(1)}%`}
+                {`${((f().self / profile().value) * 100).toFixed(1)}%`}
               </Text>
               <Text class="text-xs text-muted-foreground" style={{ width: 52, textAlign: "right", fontVariant: ["tabular-nums"] }}>
-                {`${((f().total / profile.value) * 100).toFixed(1)}%`}
+                {`${((f().total / profile().value) * 100).toFixed(1)}%`}
               </Text>
             </View>
           )}
