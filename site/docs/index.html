@@ -136,7 +136,7 @@
   <div class="bar">
     <a class="brand" href="../">
       <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 28H29" stroke="var(--edge)" stroke-width="2"/><path d="M3 22L9 15L14 19L20 7L25 13L29 10" stroke="var(--c1)" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      nsh-o11y <small>docs · 0.1.0</small>
+      nsh-o11y <small>docs</small>
     </a>
     <nav>
       <a href="../">Home</a>
@@ -177,7 +177,7 @@
   </aside>
 
   <main>
-    <div class="eyebrow">nsh-o11y 0.1.0 · NSH 0.7+</div>
+    <div class="eyebrow">nsh-o11y · NSH 0.8.1+ (0.8 series)</div>
     <h1>Documentation</h1>
     <p class="lede">Observability charts for <a href="https://nsh.dev">Native Shell</a>: metrics, logs, traces and profiles, written in TSX and drawn on NSH's native <code>&lt;Canvas&gt;</code>, with an optional Rust backend for very large series. They run on every NSH platform: iOS, Android, desktop and the web.</p>
 
@@ -195,14 +195,9 @@
     <!-- ───────────────────────── Start ───────────────────────── -->
     <section id="install">
       <h2>Install</h2>
-      <p>nsh-o11y is an nshm, an NSH module published as a crate. Add it to an app with the <code>nsh</code> CLI. Run this in the app's directory (or below it); it needs NSH 0.7 or later.</p>
-<pre data-lang="sh">nsh add nsh-o11y</pre>
-      <p>That lists <code>"nsh-o11y": "^0.1.0"</code> under <code>"dependencies"</code> in the app's <code>nsh.json</code> and pins the resolved version in <code>nsh.lock</code>. Pin a version, or take it from Git instead:</p>
-<pre data-lang="sh">nsh add nsh-o11y@0.1                        # a version range from crates.io
-nsh add github:JetSquirrel/nsh-o11y         # the newest version tag on GitHub
-nsh add --path ../nsh-o11y                  # a local checkout, while you work on it
-nsh upgrade nsh-o11y                        # the newest version nsh.json accepts
-nsh --version                               # 0.7.0 or later; `nsh update` if not</pre>
+      <p>nsh-o11y is an NSH module (nshm). For NSH 0.8.1 and later 0.8 releases, clone the <a href="https://github.com/JetSquirrel/nsh-o11y">repository</a> next to your app and run this in the app's directory.</p>
+<pre data-lang="sh">nsh add --path ../nsh-o11y</pre>
+      <p>The CLI records the dependency in the app's <code>nsh.json</code> and <code>nsh.lock</code>. For NSH 0.7, install the published release with <code>nsh add nsh-o11y@0.1.0</code>.</p>
       <div class="note"><p>The crate carries Rust (the optional <a href="#rust">backend</a>), so the app builds with the Rust toolchain from then on. If you don't register the backend, the charts run on TypeScript alone and that Rust code isn't called.</p></div>
     </section>
 
@@ -661,9 +656,9 @@ matchedValue(root, "parse")                     // samples in frames matching a 
       <h2>Rust backend</h2>
       <p>Register the backend once at startup, and every store made after that keeps its samples in Rust. Samples cross into Rust once, when they are appended, and each frame returns one SVG path per series.</p>
 <pre data-lang="ts">import * as native from "nsh-o11y/native";
-import { setNativeBackend, type NativeBackend } from "nsh-o11y";
+import { setNativeBackend } from "nsh-o11y";
 
-setNativeBackend(native as unknown as NativeBackend);</pre>
+setNativeBackend(native);</pre>
       <p>Frames on big series get about 8× faster than with the TypeScript store in NSH's interpreted JS, and the store gets past the 256 MB JS heap. In NSH, a full view of 10 million samples takes 4.4 ms with Rust; the TypeScript store runs out of memory at that size. Both stores draw identical paths, and the tests check that.</p>
       <div class="note"><p>As with any nshm, the crate builds with the app's dev profile. For an optimized build, copy the repo's <code>.cargo/config.toml</code> into your app.</p></div>
     </section>
