@@ -1,6 +1,6 @@
 [package]
 name = "nsh-o11y"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Observability charts for Native Shell (NSH): metrics, logs, traces, profiles and heatmaps, with level-of-detail rendering in TSX and Rust"

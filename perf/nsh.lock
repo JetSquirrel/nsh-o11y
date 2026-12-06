@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "nsh-o11y",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "path": "..",
       "module": "nsh-o11y/native",
       "exports": {

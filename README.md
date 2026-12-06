@@ -35,13 +35,13 @@ draws on NSH's native `<Canvas>`, so it runs on every NSH platform, and ships as
 
 ## Use
 
-This checkout supports NSH 0.8.1 and later 0.8 releases. Run the following command from an app next to your checkout.
+Add it to an NSH app (0.8.1 or a later 0.8 release) from crates.io:
 
 ```sh
-nsh add --path ../nsh-o11y
+nsh add nsh-o11y
 ```
 
-For NSH 0.7, install the published release with `nsh add nsh-o11y@0.1.0`.
+For NSH 0.7, install `nsh add nsh-o11y@0.1.0`. To work from a checkout, run `nsh add --path ../nsh-o11y` from an app next to it.
 
 ```tsx
 import { mount, View } from "nsh";
