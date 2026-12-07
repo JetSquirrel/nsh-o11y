@@ -179,3 +179,6 @@ impl SeriesBuffer {
         vec![s.samples as f64, s.points as f64, if s.decimated { 1. } else { 0. }]
     }
 }
+
+#[cfg(test)]
+mod bug_prop_tests;
