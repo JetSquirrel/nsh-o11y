@@ -3,6 +3,9 @@
 use nsh_core::prelude::*;
 
 pub mod lod;
+#[cfg(test)]
+mod invariant_tests;
+
 use lod::{Series, Stats, Trace};
 
 #[native_module("nsh-o11y/native")]
