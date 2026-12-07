@@ -1,82 +1,65 @@
-/**
- * The trace waterfall's engine and renderer: a column of span names (indented as a tree, with a toggle on
- * spans that have children) and a timeline of bars, one row per span, scrolled vertically and zoomed in
- * time. Only the rows in view are drawn. Plain TypeScript, as `ChartEngine` is.
- */
-import { drawTooltip, fitText, r1, RectBatch, type TooltipLine } from "./draw";
+/** Trace waterfall engine and two-layer renderer: tree column, timeline bars, minimap, events. Pure TS. */
+import {
+  diamondPath, drawDiamonds, drawRowHover, drawSelection, drawTimelineBodyChrome, drawTimelineTicks,
+  drawTooltip, fillBg, fitText, r1, RectBatch, ScrollState, Viewport1D, withClip, type TooltipLine,
+} from "./draw";
+import { ERROR_COLOR } from "./palette";
 import { fontOf, measureCached, type Ctx2D, type PathFactory } from "./render";
 import { formatValue, valueTicks } from "./scale";
 import type { SpanEvent, TraceModel, WaterfallRow } from "./traces";
 import type { ChartTheme } from "./types";
 
-export const ERROR_COLOR = "#e34948";
-/** How thick the red edge inside a failed span's bar is, in points. */
+export { ERROR_COLOR };
 const ERROR_EDGE = 1.5;
 
-/** An exception or error event (OpenTelemetry names them "exception"): drawn red. */
-export function isErrorEvent(ev: SpanEvent) {
-  return /exception|error|fail/i.test(ev.name);
-}
+export function isErrorEvent(ev: SpanEvent) { return /exception|error|fail/i.test(ev.name); }
 
 export interface WaterfallOptions {
-  rowHeight: number;
-  /** The name column's width; the timeline gets the rest. */
-  labelWidth: number;
-  /** Mark the critical path. */
-  criticalPath: boolean;
-  /** An overview of the whole trace above the time axis, the range in view marked on it. */
-  minimap: boolean;
+  rowHeight: number; labelWidth: number; criticalPath: boolean; minimap: boolean;
 }
 
 export class WaterfallEngine {
-  width = 0;
-  height = 0;
+  width = 0; height = 0; axis = 26; zoomed = false; selected = -1; hover = -1; tickStep = 0;
   options: WaterfallOptions = { rowHeight: 22, labelWidth: 280, criticalPath: true, minimap: true };
   model: TraceModel | null = null;
   rows: readonly WaterfallRow[] = [];
-  /** The time in view, relative to the trace's start (ms). */
-  v0 = 0;
-  v1 = 1;
-  zoomed = false;
-  scrollY = 0;
-  /** The time axis row's height. */
-  axis = 26;
-  /** The overview row's height (0 without one). */
-  get mini() {
-    return this.options.minimap ? 38 : 0;
-  }
-  /** What sits above the rows: the overview and the time axis. */
-  get header() {
-    return this.mini + this.axis;
-  }
-  /** A drag across the overview, in points. */
-  miniSelection: { from: number; to: number } | null = null;
-  private miniCache: { key: string; paths: [string, string][] } | null = null;
-  selected = -1;
-  hover = -1;
   pointer = { x: 0, y: 0 };
   selection: { from: number; to: number } | null = null;
+  miniSelection: { from: number; to: number } | null = null;
   ticks: number[] = [];
-  tickStep = 0;
   services = new Map<string, string>();
   critical = new Set<string>();
   measure: (t: string) => number = (t) => t.length * 6;
+  private vp = new Viewport1D();
+  private scroll = new ScrollState();
+  private miniCache: { key: string; paths: [string, string][] } | null = null;
+  private miniCompiled: { key: string; factory: PathFactory; paths: [string, unknown][] } | null = null;
+
+  get v0() { return this.vp.v0; } set v0(v: number) { this.vp.v0 = v; }
+  get v1() { return this.vp.v1; } set v1(v: number) { this.vp.v1 = v; }
+  get scrollY() { return this.scroll.y; } set scrollY(v: number) { this.scroll.y = v; }
+  get mini() { return this.options.minimap ? 38 : 0; }
+  get header() { return this.mini + this.axis; }
+  get contentHeight() { return this.rows.length * this.options.rowHeight; }
+  get duration() { return this.model ? Math.max(1e-6, this.model.duration) : 1; }
+  get labelWidth() { return Math.max(0, Math.min(this.options.labelWidth, Math.max(120, this.width * 0.45), this.width - 21)); }
+
+  get timeline() {
+    const left = Math.min(this.labelWidth + 8, Math.max(0, this.width - 1));
+    const width = this.width >= 21 ? Math.max(1, this.width - left - 12) : Math.max(0, this.width - left);
+    return { left, top: this.header, width, height: Math.max(1, this.height - this.header) };
+  }
 
   setModel(model: TraceModel | null, palette: readonly string[]) {
-    this.model = model;
-    this.services.clear();
-    if (model) model.services.forEach((s, i) => this.services.set(s, palette[i % palette.length]));
+    this.model = model; this.setPalette(palette);
     this.critical = model ? model.criticalPath() : new Set();
-    this.miniCache = null;
     if (!this.zoomed) this.reset();
   }
 
-  /** Colors the services again, keeping the zoom, the scroll and the selection. */
   setPalette(palette: readonly string[]) {
-    const m = this.model;
     this.services.clear();
-    if (m) m.services.forEach((s, i) => this.services.set(s, palette[i % palette.length]));
-    this.miniCache = null;
+    if (this.model) this.model.services.forEach((s, i) => this.services.set(s, palette[i % palette.length]));
+    this.miniCache = null; this.miniCompiled = null;
   }
 
   setRows(rows: readonly WaterfallRow[]) {
@@ -85,106 +68,34 @@ export class WaterfallEngine {
     this.clampScroll();
   }
 
-  setSize(width: number, height: number) {
-    this.width = width;
-    this.height = height;
-    this.clampScroll();
-    this.ticks = [];
-  }
-
-  get labelWidth() {
-    return Math.min(this.options.labelWidth, Math.max(120, this.width * 0.45));
-  }
-
-  /** The timeline's rectangle: right of the names, under the header. */
-  get timeline() {
-    const left = this.labelWidth + 8;
-    return { left, top: this.header, width: Math.max(1, this.width - left - 12), height: Math.max(1, this.height - this.header) };
-  }
-
-  get duration() {
-    return this.model ? Math.max(1e-6, this.model.duration) : 1;
-  }
-
-  reset() {
-    this.v0 = 0;
-    this.v1 = this.duration;
-    this.zoomed = false;
-  }
+  setSize(width: number, height: number) { this.width = width; this.height = height; this.clampScroll(); this.ticks = []; }
+  reset() { this.vp.v0 = 0; this.vp.v1 = this.duration; this.zoomed = false; }
 
   setView(a: number, b: number) {
-    const d = this.duration;
-    const minSpan = d / 1e6;
-    if (b - a < minSpan) {
-      const m = (a + b) / 2;
-      a = m - minSpan / 2;
-      b = m + minSpan / 2;
-    }
+    if (!isFinite(a) || !isFinite(b)) return;
+    const d = this.duration, minSpan = d / 1e6;
+    if (b - a < minSpan) { const m = (a + b) / 2; a = m - minSpan / 2; b = m + minSpan / 2; }
     const span = Math.min(d, b - a);
     a = Math.max(0, Math.min(d - span, a));
-    this.v0 = a;
-    this.v1 = a + span;
-    this.zoomed = this.v0 > 0 || this.v1 < d;
+    this.vp.v0 = a; this.vp.v1 = a + span; this.zoomed = a > 0 || a + span < d;
   }
 
-  toPx(rel: number) {
-    const t = this.timeline;
-    return t.left + ((rel - this.v0) / (this.v1 - this.v0)) * t.width;
-  }
-
-  fromPx(px: number) {
-    const t = this.timeline;
-    return this.v0 + ((px - t.left) / t.width) * (this.v1 - this.v0);
-  }
+  toPx(rel: number) { const t = this.timeline; return this.vp.toPx(rel, t.left, t.width); }
+  fromPx(px: number) { const t = this.timeline; return this.vp.fromPx(px, t.left, t.width); }
 
   zoomAt(factor: number, px: number) {
     if (!(factor > 0) || !isFinite(factor)) return;
-    const at = this.fromPx(px);
-    const span = (this.v1 - this.v0) / factor;
-    const f = (at - this.v0) / (this.v1 - this.v0);
+    const at = this.fromPx(px), span = (this.vp.v1 - this.vp.v0) / factor, f = (at - this.vp.v0) / (this.vp.v1 - this.vp.v0);
     this.setView(at - f * span, at - f * span + span);
   }
 
-  panBy(dx: number) {
-    const d = (dx / this.timeline.width) * (this.v1 - this.v0);
-    this.setView(this.v0 - d, this.v1 - d);
-  }
+  panBy(dx: number) { const r = this.vp.panRange(dx, this.timeline.width); if (r) this.setView(r[0], r[1]); }
+  clampScroll() { this.scroll.clamp(this.contentHeight, this.height - this.header); }
+  scrollBy(dy: number) { this.scroll.by(dy, this.contentHeight, this.height - this.header); }
+  reveal(i: number) { this.scroll.reveal(i, this.options.rowHeight, this.contentHeight, this.height - this.header); }
+  rowAt(y: number) { return this.scroll.rowAt(y, this.header, this.options.rowHeight, this.rows.length); }
+  rowTop(i: number) { return this.scroll.rowTop(i, this.header, this.options.rowHeight); }
 
-  get contentHeight() {
-    return this.rows.length * this.options.rowHeight;
-  }
-
-  clampScroll() {
-    const max = Math.max(0, this.contentHeight - (this.height - this.header));
-    this.scrollY = Math.max(0, Math.min(max, this.scrollY));
-  }
-
-  scrollBy(dy: number) {
-    this.scrollY += dy;
-    this.clampScroll();
-  }
-
-  /** Scrolls row i into view. */
-  reveal(i: number) {
-    const rh = this.options.rowHeight;
-    const view = this.height - this.header;
-    if (i * rh < this.scrollY) this.scrollY = i * rh;
-    else if ((i + 1) * rh > this.scrollY + view) this.scrollY = (i + 1) * rh - view;
-    this.clampScroll();
-  }
-
-  /** The row at y points, or -1. */
-  rowAt(y: number) {
-    if (y < this.header) return -1;
-    const i = Math.floor((y - this.header + this.scrollY) / this.options.rowHeight);
-    return i >= 0 && i < this.rows.length ? i : -1;
-  }
-
-  rowTop(i: number) {
-    return this.header + i * this.options.rowHeight - this.scrollY;
-  }
-
-  /** Where row i's toggle is (x from, x to), or null when the span has no children. */
   toggleAt(i: number): [number, number] | null {
     const row = this.rows[i];
     if (!row || !row.children) return null;
@@ -192,361 +103,227 @@ export class WaterfallEngine {
     return [x - 4, x + 14];
   }
 
-  inTimeline(x: number, y: number) {
-    const t = this.timeline;
-    return x >= t.left && x <= t.left + t.width && y >= this.header;
-  }
+  inTimeline(x: number, y: number) { const t = this.timeline; return x >= t.left && x <= t.left + t.width && y >= this.header; }
+  endSelection(): [number, number] | null { const s = this.selection; this.selection = null; const t = this.timeline; return this.vp.selectionRange(s, t.left, t.width); }
+  miniPx(rel: number) { const t = this.timeline; return t.left + (rel / this.duration) * t.width; }
+  miniTime(px: number) { const t = this.timeline; return Math.max(0, Math.min(this.duration, ((px - t.left) / t.width) * this.duration)); }
+  inMinimap(x: number, y: number) { const t = this.timeline; return this.mini > 0 && y < this.mini && x >= t.left - 4 && x <= t.left + t.width + 4; }
 
-  endSelection(): [number, number] | null {
-    const s = this.selection;
-    this.selection = null;
-    if (!s || Math.abs(s.to - s.from) < 4) return null;
-    const t = this.timeline;
-    const a = this.fromPx(Math.max(t.left, Math.min(s.from, s.to)));
-    const b = this.fromPx(Math.min(t.left + t.width, Math.max(s.from, s.to)));
-    return b > a ? [a, b] : null;
-  }
-
-  /** In the overview: x of a time (ms from the trace's start) over the whole trace, and back. */
-  miniPx(rel: number) {
-    const t = this.timeline;
-    return t.left + (rel / this.duration) * t.width;
-  }
-
-  miniTime(px: number) {
-    const t = this.timeline;
-    return Math.max(0, Math.min(this.duration, ((px - t.left) / t.width) * this.duration));
-  }
-
-  inMinimap(x: number, y: number) {
-    const t = this.timeline;
-    return this.mini > 0 && y < this.mini && x >= t.left - 4 && x <= t.left + t.width + 4;
-  }
-
-  /** The range a drag across the overview picked, or null for a tap. */
   endMiniSelection(): [number, number] | null {
-    const s = this.miniSelection;
-    this.miniSelection = null;
+    const s = this.miniSelection; this.miniSelection = null;
     if (!s || Math.abs(s.to - s.from) < 4) return null;
     return [this.miniTime(Math.min(s.from, s.to)), this.miniTime(Math.max(s.from, s.to))];
   }
 
-  /** Moves the range in view to center on the overview's x, keeping its width. */
-  centerAt(px: number) {
-    const span = this.v1 - this.v0;
-    const at = this.miniTime(px);
-    this.setView(at - span / 2, at + span / 2);
-  }
+  centerAt(px: number) { const span = this.vp.v1 - this.vp.v0, at = this.miniTime(px); this.setView(at - span / 2, at + span / 2); }
 
-  /**
-   * The overview's bars: every span (folded or not), one thin row each in tree order, squeezed into the
-   * overview's height; one path per service color, made again only when the trace or the width changes.
-   */
+  /** Overview bars per service color; rasterized into merged pixel intervals per vertical band for large traces. */
   miniPaths(): [string, string][] {
-    const m = this.model;
-    const t = this.timeline;
-    const key = `${t.left}|${t.width}|${this.mini}`;
+    const m = this.model, t = this.timeline, key = `${t.left}|${t.width}|${this.mini}`;
     if (this.miniCache && this.miniCache.key === key) return this.miniCache.paths;
-    const paths = new Map<string, string[]>();
-    if (m && this.mini > 0) {
-      const all = m.rows();
-      const top = 5;
-      const h = this.mini - 10;
-      const rh = Math.max(0.5, Math.min(3, h / Math.max(1, all.length)));
-      for (let i = 0; i < all.length; i++) {
-        const row = all[i];
-        const s = row.span;
-        const x = this.miniPx(s.start - m.start);
-        const w = Math.max(0.75, (s.duration / this.duration) * t.width);
-        const y = top + (all.length > 1 ? (i / (all.length - 1)) * (h - rh) : 0);
-        const c = this.colorOf(row);
-        let parts = paths.get(c);
-        if (!parts) paths.set(c, (parts = []));
-        parts.push(`M${r1(x)} ${r1(y)}h${r1(w)}v${r1(rh)}h${r1(-w)}z`);
+    const out: [string, string][] = [];
+    if (m && this.mini > 0 && t.width > 0) {
+      const all = m.rows(), n = all.length, top = 5, h = this.mini - 10, dur = this.duration;
+      if (n <= 250) {
+        const paths = new Map<string, string[]>(), rh = Math.max(0.5, Math.min(3, h / Math.max(1, n)));
+        for (let i = 0; i < n; i++) {
+          const s = all[i].span, x = t.left + ((s.start - m.start) / dur) * t.width;
+          const w = Math.max(0.75, (s.duration / dur) * t.width), y = top + (n > 1 ? (i / (n - 1)) * (h - rh) : 0);
+          const c = this.services.get(s.service) ?? "#888888";
+          let parts = paths.get(c); if (!parts) paths.set(c, (parts = []));
+          parts.push(`M${r1(x)} ${r1(y)}h${r1(w)}v${r1(rh)}h${r1(-w)}z`);
+        }
+        for (const [c, parts] of paths) out.push([c, parts.join("")]);
+      } else {
+        const bands = Math.min(24, Math.max(1, Math.round(h))), bandH = h / bands, rhStr = r1(bandH);
+        const stepX = t.width > 360 ? 2 : 1, W = Math.max(1, Math.ceil(t.width / stepX));
+        const scale = W / dur, mStart = m.start, colors: string[] = [];
+        const colorIdx: Record<string, number> = Object.create(null);
+        const svcToCi: Record<string, number> = Object.create(null);
+        for (const [svc, col] of this.services) {
+          let ci = colorIdx[col];
+          if (ci === undefined) { ci = colors.length; colors.push(col); colorIdx[col] = ci; }
+          svcToCi[svc] = ci;
+        }
+        const fallbackCi = colorIdx["#888888"] ?? colors.length;
+        if (fallbackCi === colors.length) { colors.push("#888888"); colorIdx["#888888"] = fallbackCi; }
+        const C = colors.length, diffs: Int32Array[] = new Array(C), bufs: string[][] = new Array(C);
+        const bMin = new Int32Array(C).fill(W), bMax = new Int32Array(C).fill(-1);
+        for (let ci = 0; ci < C; ci++) { diffs[ci] = new Int32Array(W + 1); bufs[ci] = []; }
+        let curBand = 0, bandEnd = Math.ceil(n / bands), lastSvc = "", lastCi = fallbackCi;
+        const flush = (b: number) => {
+          const ry = r1(top + b * bandH);
+          for (let ci = 0; ci < C; ci++) {
+            const hi = bMax[ci]; if (hi < 0) continue;
+            const lo = bMin[ci], d = diffs[ci], parts = bufs[ci];
+            bMin[ci] = W; bMax[ci] = -1;
+            let acc = 0, run = -1;
+            for (let px = lo; px <= hi; px++) {
+              acc += d[px]; d[px] = 0;
+              if (acc > 0) { if (run < 0) run = px; }
+              else if (run >= 0) { const rw = (px - run) * stepX; parts.push(`M${r1(t.left + run * stepX)} ${ry}h${rw}v${rhStr}h-${rw}z`); run = -1; }
+            }
+          }
+        };
+        for (let i = 0; i < n; i++) {
+          if (i >= bandEnd && curBand < bands - 1) {
+            flush(curBand);
+            curBand = ((i * bands) / n) | 0;
+            bandEnd = Math.ceil(((curBand + 1) * n) / bands);
+          }
+          const s = all[i].span, svc = s.service;
+          let ci = lastCi;
+          if (svc !== lastSvc) { lastSvc = svc; const v = svcToCi[svc]; ci = lastCi = v !== undefined ? v : fallbackCi; }
+          const rel = s.start - mStart;
+          let x0 = (rel * scale) | 0;
+          if (x0 < 0) x0 = 0; else if (x0 >= W) x0 = W - 1;
+          let x1 = ((rel + (s.duration > 0 ? s.duration : 0)) * scale + 0.999999) | 0;
+          if (x1 <= x0) x1 = x0 + 1; else if (x1 > W) x1 = W;
+          const d = diffs[ci]; d[x0]++; d[x1]--;
+          if (x0 < bMin[ci]) bMin[ci] = x0;
+          if (x1 > bMax[ci]) bMax[ci] = x1;
+        }
+        flush(curBand);
+        for (let ci = 0; ci < C; ci++) if (bufs[ci].length) out.push([colors[ci], bufs[ci].join("")]);
       }
     }
-    this.miniCache = { key, paths: [...paths].map(([c, parts]) => [c, parts.join("")]) };
-    return this.miniCache.paths;
+    this.miniCache = { key, paths: out };
+    return out;
+  }
+
+  /** Compiled overview Path2Ds cached by (geometry key, pathFactory) so scroll frames parse 0 paths. */
+  miniCompiledPaths(path: PathFactory): readonly [string, unknown][] {
+    const t = this.timeline, key = `${t.left}|${t.width}|${this.mini}`;
+    if (this.miniCompiled && this.miniCompiled.key === key && this.miniCompiled.factory === path) return this.miniCompiled.paths;
+    const compiled: [string, unknown][] = this.miniPaths().map(([c, d]) => [c, path(d)]);
+    this.miniCompiled = { key, factory: path, paths: compiled };
+    return compiled;
   }
 
   updateTicks() {
-    const t = this.timeline;
-    const span = this.v1 - this.v0;
-    const ticks = valueTicks(this.v0, this.v1, t.width, 90);
-    this.ticks = ticks;
-    this.tickStep = ticks.length > 1 ? ticks[1] - ticks[0] : span;
+    this.ticks = valueTicks(this.vp.v0, this.vp.v1, this.timeline.width, 90);
+    this.tickStep = this.ticks.length > 1 ? this.ticks[1] - this.ticks[0] : this.vp.v1 - this.vp.v0;
   }
 
-  colorOf(row: WaterfallRow) {
-    return this.services.get(row.span.service) ?? "#888888";
-  }
+  colorOf(row: WaterfallRow) { return this.services.get(row.span.service) ?? "#888888"; }
 
-  /** What the tooltip says about row i. */
   rowLines(i: number, errorColor = ERROR_COLOR): TooltipLine[] {
     const row = this.rows[i];
     if (!row || !this.model) return [];
-    const s = row.span;
+    const s = row.span, m0 = this.model.start;
     const lines: TooltipLine[] = [
       { text: s.name, color: this.colorOf(row) },
       { text: `${s.service}${s.kind ? ` · ${s.kind}` : ""}`, muted: true },
       { text: `duration ${formatValue(s.duration, "ms")} · self ${formatValue(row.self, "ms")}` },
-      { text: `starts at +${formatValue(s.start - this.model.start, "ms")}`, muted: true },
+      { text: `starts at +${formatValue(s.start - m0, "ms")}`, muted: true },
     ];
     if (s.status === "error") lines.push({ text: "error", color: errorColor });
     const evs = s.events ?? [];
-    for (const ev of evs.slice(0, 4)) lines.push({ text: `◆ ${ev.name} at +${formatValue(ev.time - this.model.start, "ms")}`, color: isErrorEvent(ev) ? errorColor : undefined, muted: !isErrorEvent(ev) });
+    for (let k = 0; k < Math.min(4, evs.length); k++) {
+      const ev = evs[k], err = isErrorEvent(ev);
+      lines.push({ text: `◆ ${ev.name} at +${formatValue(ev.time - m0, "ms")}`, color: err ? errorColor : undefined, muted: !err });
+    }
     if (evs.length > 4) lines.push({ text: `+${evs.length - 4} more events`, muted: true });
     return lines;
   }
 }
 
-/** Names, bars, the time axis. */
 export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme, path: PathFactory) {
-  const font = fontOf(theme);
-  const rh = e.options.rowHeight;
-  const tl = e.timeline;
-  const m = e.model;
-  const errColor = theme.error ?? ERROR_COLOR;
-  const bodyH = Math.max(0, e.height - e.header);
+  const font = fontOf(theme), rh = e.options.rowHeight, tl = e.timeline, m = e.model;
+  const errColor = theme.error ?? ERROR_COLOR, bodyH = Math.max(0, e.height - e.header);
   e.updateTicks();
-  if (theme.background) {
-    cx.fillStyle = theme.background;
-    cx.fillRect(0, 0, e.width, e.height);
-  }
+  fillBg(cx, theme.background, e.width, e.height);
   cx.font = font;
   const first = Math.max(0, Math.floor(e.scrollY / rh));
   const last = Math.min(e.rows.length - 1, Math.ceil((e.scrollY + bodyH) / rh));
 
-  // Zebra rows, the selected one, and the grid at the time ticks.
-  const zebra = new RectBatch();
-  for (let i = first; i <= last; i++) if (i % 2 === 1) zebra.add(theme.grid, 0, e.rowTop(i), e.width, rh);
-  cx.save();
-  cx.beginPath();
-  cx.rect(0, e.header, e.width, bodyH);
-  cx.clip();
-  zebra.fill(cx, path, 0.5);
-  if (e.selected >= first && e.selected <= last) {
-    cx.globalAlpha = 0.14;
-    cx.fillStyle = theme.selection;
-    cx.fillRect(0, r1(e.rowTop(e.selected)), e.width, rh);
-    cx.globalAlpha = 1;
-  }
-  let grid = "";
-  for (const v of e.ticks) {
-    const x = Math.round(e.toPx(v)) + 0.5;
-    if (x < tl.left - 0.5 || x > tl.left + tl.width + 0.5) continue;
-    grid += `M${x} ${e.header}V${e.height}`;
-  }
-  grid += `M${Math.round(e.labelWidth) + 0.5} 0V${e.height}`;
-  cx.strokeStyle = theme.grid;
-  cx.lineWidth = 1;
-  cx.stroke(path(grid));
-
-  if (m) {
-    // Bars, batched by color; errors outlined; the critical path underlined.
-    const bars = new RectBatch();
-    const errors = new RectBatch();
-    let crit = "";
-    let toggles = "";
-    let marks = "";
-    let errMarks = "";
+  withClip(cx, 0, e.header, e.width, bodyH, () => {
+    drawTimelineBodyChrome(cx, path, theme, {
+      width: e.width, height: e.height, header: e.header, rowHeight: rh, first, last,
+      rowTop: (i) => e.rowTop(i), ticks: e.ticks, toPx: (v) => e.toPx(v),
+      minX: tl.left, maxX: tl.left + tl.width, dividerX: e.labelWidth, selected: e.selected >= 0 ? e.selected : undefined,
+    });
+    if (!m) return;
+    const bars = new RectBatch(), errors = new RectBatch(), dots = new RectBatch();
+    let crit = "", toggles = "", marks = "", errMarks = "";
     const bh = Math.max(4, Math.round(rh * 0.5));
     for (let i = first; i <= last; i++) {
-      const row = e.rows[i];
-      const s = row.span;
-      const y = e.rowTop(i);
-      const a = e.toPx(s.start - m.start);
-      const b = e.toPx(s.start - m.start + s.duration);
-      const l = Math.max(tl.left, a);
-      const rr = Math.min(tl.left + tl.width, Math.max(b, a + 1));
-      const by = y + (rh - bh) / 2;
+      const row = e.rows[i], s = row.span, y = e.rowTop(i), cy = y + rh / 2;
+      const a = e.toPx(s.start - m.start), b = e.toPx(s.start - m.start + s.duration);
+      const l = Math.max(tl.left, a), rr = Math.min(tl.left + tl.width, Math.max(b, a + 1)), by = y + (rh - bh) / 2;
       if (rr > l) {
         const w = Math.max(1, rr - l);
         if (s.status === "error") {
-          // A red edge inside the bar's own box: the bar filled red, its color filled over it inset. Fills
-          // line up where a stroke around the bar would spill past it.
           errors.add(errColor, l, by, w, bh);
           if (w > 2 * ERROR_EDGE && bh > 2 * ERROR_EDGE) bars.add(e.colorOf(row), l + ERROR_EDGE, by + ERROR_EDGE, w - 2 * ERROR_EDGE, bh - 2 * ERROR_EDGE);
         } else bars.add(e.colorOf(row), l, by, w, bh);
         if (e.options.criticalPath && e.critical.has(s.spanId)) crit += `M${r1(l)} ${r1(by + bh + 2)}H${r1(rr)}`;
       }
-      // Span events: a diamond on the bar at each one's time, red for exceptions.
-      if (s.events) {
-        const cy = y + rh / 2;
-        for (const ev of s.events) {
-          const x = e.toPx(ev.time - m.start);
-          if (x < tl.left - 4 || x > tl.left + tl.width + 4) continue;
-          const d = `M${r1(x)} ${r1(cy - 4)}L${r1(x + 4)} ${r1(cy)}L${r1(x)} ${r1(cy + 4)}L${r1(x - 4)} ${r1(cy)}Z`;
-          if (isErrorEvent(ev)) errMarks += d;
-          else marks += d;
-        }
+      if (s.events) for (const ev of s.events) {
+        const x = e.toPx(ev.time - m.start);
+        if (x < tl.left - 4 || x > tl.left + tl.width + 4) continue;
+        const d = diamondPath(x, cy, 4);
+        if (isErrorEvent(ev)) errMarks += d; else marks += d;
       }
-      // A triangle toggle: pointing down when open, right when collapsed.
       if (row.children) {
         const tx = 6 + row.depth * 14;
-        const ty = y + rh / 2;
-        toggles += row.collapsed ? `M${tx + 2} ${ty - 4}L${tx + 6} ${ty}L${tx + 2} ${ty + 4}Z` : `M${tx} ${ty - 2}L${tx + 8} ${ty - 2}L${tx + 4} ${ty + 2.5}Z`;
+        toggles += row.collapsed ? `M${tx + 2} ${cy - 4}L${tx + 6} ${cy}L${tx + 2} ${cy + 4}Z` : `M${tx} ${cy - 2}L${tx + 8} ${cy - 2}L${tx + 4} ${cy + 2.5}Z`;
       }
     }
-    errors.fill(cx, path);
-    bars.fill(cx, path);
-    if (crit) {
-      cx.strokeStyle = theme.text;
-      cx.lineWidth = 1.5;
-      cx.globalAlpha = 0.6;
-      cx.stroke(path(crit));
-      cx.globalAlpha = 1;
-    }
-    if (toggles) {
-      cx.fillStyle = theme.muted;
-      cx.fill(path(toggles));
-    }
-    for (const [d, color] of [[marks, theme.text], [errMarks, errColor]] as const) {
-      if (!d) continue;
-      const p = path(d);
-      cx.fillStyle = theme.surface;
-      cx.fill(p);
-      cx.strokeStyle = color;
-      cx.lineWidth = 1.5;
-      cx.stroke(p);
-    }
-
-    // Names: service dot, name, with the service muted after it; the duration by the bar.
+    errors.fill(cx, path); bars.fill(cx, path);
+    if (crit) { cx.strokeStyle = theme.text; cx.lineWidth = 1.5; cx.globalAlpha = 0.6; cx.stroke(path(crit)); cx.globalAlpha = 1; }
+    if (toggles) { cx.fillStyle = theme.muted; cx.fill(path(toggles)); }
+    drawDiamonds(cx, path, marks, theme.surface, theme.text);
+    drawDiamonds(cx, path, errMarks, theme.surface, errColor);
     cx.textBaseline = "middle";
-    const dots = new RectBatch();
     for (let i = first; i <= last; i++) {
-      const row = e.rows[i];
-      const s = row.span;
-      const y = e.rowTop(i) + rh / 2;
-      const x = 6 + row.depth * 14 + 14;
+      const row = e.rows[i], s = row.span, y = e.rowTop(i) + rh / 2, x = 20 + row.depth * 14;
       dots.add(e.colorOf(row), x, y - 4, 3, 8);
       const nameMax = e.labelWidth - x - 14;
-      cx.textAlign = "left";
-      cx.fillStyle = s.status === "error" ? errColor : theme.text;
+      cx.textAlign = "left"; cx.fillStyle = s.status === "error" ? errColor : theme.text;
       const name = fitText(cx, font, s.name, nameMax);
       cx.fillText(name, r1(x + 8), r1(y));
-      const used = measureCached(cx, font, name);
-      const svc = fitText(cx, font, s.service, nameMax - used - 8);
-      if (svc) {
-        cx.fillStyle = theme.muted;
-        cx.fillText(svc, r1(x + 8 + used + 8), r1(y));
-      }
-      // Duration after the bar, or before it when there is no room after.
-      const label = formatValue(s.duration, "ms");
-      const w = measureCached(cx, font, label);
-      const a = e.toPx(s.start - m.start);
-      const b = e.toPx(s.start - m.start + s.duration);
+      const used = measureCached(cx, font, name), svc = fitText(cx, font, s.service, nameMax - used - 8);
+      if (svc) { cx.fillStyle = theme.muted; cx.fillText(svc, r1(x + 16 + used), r1(y)); }
+      const label = formatValue(s.duration, "ms"), w = measureCached(cx, font, label);
+      const a = e.toPx(s.start - m.start), b = e.toPx(s.start - m.start + s.duration);
       cx.fillStyle = theme.muted;
-      if (b + 6 + w <= tl.left + tl.width && b >= tl.left - w) {
-        cx.textAlign = "left";
-        cx.fillText(label, r1(Math.max(tl.left, b) + 6), r1(y));
-      } else if (a - 6 - w >= tl.left && a <= tl.left + tl.width + w) {
-        cx.textAlign = "right";
-        cx.fillText(label, r1(Math.min(tl.left + tl.width, a) - 6), r1(y));
-      }
+      if (b + 6 + w <= tl.left + tl.width && b >= tl.left - w) { cx.textAlign = "left"; cx.fillText(label, r1(Math.max(tl.left, b) + 6), r1(y)); }
+      else if (a - 6 - w >= tl.left && a <= tl.left + tl.width + w) { cx.textAlign = "right"; cx.fillText(label, r1(Math.min(tl.left + tl.width, a) - 6), r1(y)); }
     }
     dots.fill(cx, path);
-  }
-  cx.restore();
+  });
 
-  // Header: the overview, then the time axis. Unfilled: the rows are clipped below it, so it shows whatever
-  // the waterfall sits on (a card is often not the page's background).
-  if (theme.background) {
-    cx.fillStyle = theme.background;
-    cx.fillRect(0, 0, e.width, e.header);
-  }
-  cx.strokeStyle = theme.grid;
-  cx.lineWidth = 1;
-  cx.beginPath();
-  cx.moveTo(0, e.header - 0.5);
-  cx.lineTo(e.width, e.header - 0.5);
-  if (e.mini > 0) {
-    cx.moveTo(0, e.mini - 0.5);
-    cx.lineTo(e.width, e.mini - 0.5);
-  }
+  fillBg(cx, theme.background, e.width, e.header);
+  cx.strokeStyle = theme.grid; cx.lineWidth = 1; cx.beginPath();
+  cx.moveTo(0, e.header - 0.5); cx.lineTo(e.width, e.header - 0.5);
+  if (e.mini > 0) { cx.moveTo(0, e.mini - 0.5); cx.lineTo(e.width, e.mini - 0.5); }
   cx.stroke();
-  const summary = m ? `${m.spans.length} spans · ${m.services.length} services · ${formatValue(m.duration, "ms")}` : "No trace";
   if (e.mini > 0) {
-    // Zoomed: every bar faded, then the range in view drawn again at full strength and outlined. No veil
-    // of a background color, which would have to match whatever the waterfall sits on.
-    const paths = e.miniPaths().map(([color, d]) => [color, path(d)] as const);
-    const draw = () => {
-      for (const [color, p] of paths) {
-        cx.fillStyle = color;
-        cx.fill(p);
-      }
-    };
+    const paths = e.miniCompiledPaths(path);
+    const draw = () => { for (let i = 0; i < paths.length; i++) { cx.fillStyle = paths[i][0]; cx.fill(paths[i][1]); } };
     if (!e.zoomed) draw();
     else {
-      const a = e.miniPx(e.v0);
-      const b = e.miniPx(e.v1);
-      cx.globalAlpha = 0.3;
-      draw();
-      cx.globalAlpha = 1;
-      cx.save();
-      cx.beginPath();
-      cx.rect(r1(a), 0, r1(Math.max(1, b - a)), e.mini);
-      cx.clip();
-      draw();
-      cx.restore();
-      cx.strokeStyle = theme.selection;
-      cx.lineWidth = 1.5;
-      cx.beginPath();
-      cx.rect(r1(a), 2, r1(Math.max(2, b - a)), e.mini - 4);
-      cx.stroke();
+      const a = e.miniPx(e.v0), b = e.miniPx(e.v1);
+      cx.globalAlpha = 0.3; draw(); cx.globalAlpha = 1;
+      withClip(cx, r1(a), 0, r1(Math.max(1, b - a)), e.mini, draw);
+      cx.strokeStyle = theme.selection; cx.lineWidth = 1.5;
+      cx.beginPath(); cx.rect(r1(a), 2, r1(Math.max(2, b - a)), e.mini - 4); cx.stroke();
     }
   }
-  cx.fillStyle = theme.muted;
-  cx.textBaseline = "middle";
-  cx.textAlign = "left";
+  const summary = m ? `${m.spans.length} spans · ${m.services.length} services · ${formatValue(m.duration, "ms")}` : "No trace";
+  cx.fillStyle = theme.muted; cx.textBaseline = "middle"; cx.textAlign = "left";
   cx.fillText(fitText(cx, font, summary, e.labelWidth - 12), 6, r1(e.mini > 0 ? e.mini / 2 : e.header / 2));
-  if (e.mini > 0) cx.fillText(e.zoomed ? `${formatValue(e.v1 - e.v0, "ms")} in view` : "", 6, r1(e.mini + e.axis / 2));
-  cx.textAlign = "center";
-  let lastRight = tl.left - 4;
-  for (const v of e.ticks) {
-    const label = formatValue(v, "ms", e.tickStep);
-    const w = measureCached(cx, font, label);
-    const x = Math.max(tl.left + w / 2, Math.min(e.width - w / 2 - 2, e.toPx(v)));
-    if (x - w / 2 < lastRight + 6) continue;
-    cx.fillText(label, r1(x), r1(e.mini + e.axis / 2));
-    lastRight = x + w / 2;
-  }
+  if (e.mini > 0 && e.zoomed) cx.fillText(`${formatValue(e.v1 - e.v0, "ms")} in view`, 6, r1(e.mini + e.axis / 2));
+  drawTimelineTicks(cx, e.ticks, (v) => e.toPx(v), (v) => formatValue(v, "ms", e.tickStep), e.mini + e.axis / 2, tl.left, e.width - 2, font);
 }
 
-/** The hovered row, the zoom box and the tooltip. */
 export function renderWaterfallOverlay(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme) {
-  const tl = e.timeline;
-  const rh = e.options.rowHeight;
-  const bodyH = Math.max(0, e.height - e.header);
-  const errColor = theme.error ?? ERROR_COLOR;
-  cx.save();
-  cx.beginPath();
-  cx.rect(0, e.header, e.width, bodyH);
-  cx.clip();
-  if (e.hover >= 0) {
-    cx.globalAlpha = 0.07;
-    cx.fillStyle = theme.text;
-    cx.fillRect(0, r1(e.rowTop(e.hover)), e.width, rh);
-    cx.globalAlpha = 1;
-  }
-  const s = e.selection;
-  if (s) {
-    const a = Math.max(tl.left, Math.min(s.from, s.to));
-    const b = Math.min(tl.left + tl.width, Math.max(s.from, s.to));
-    cx.globalAlpha = 0.14;
-    cx.fillStyle = theme.selection;
-    cx.fillRect(r1(a), e.header, r1(b - a), bodyH);
-    cx.globalAlpha = 1;
-  }
-  cx.restore();
-  const ms = e.miniSelection;
-  if (ms && e.mini > 2) {
-    const a = Math.max(tl.left, Math.min(ms.from, ms.to));
-    const b = Math.min(tl.left + tl.width, Math.max(ms.from, ms.to));
-    cx.globalAlpha = 0.2;
-    cx.fillStyle = theme.selection;
-    cx.fillRect(r1(a), 1, r1(b - a), e.mini - 2);
-    cx.globalAlpha = 1;
-  }
-  if (!s && e.hover >= 0 && e.pointer.x > e.labelWidth) drawTooltip(cx, theme, e.rowLines(e.hover, errColor), e.pointer.x, e.pointer.y, e.width, e.height);
+  const tl = e.timeline, bodyH = Math.max(0, e.height - e.header), errColor = theme.error ?? ERROR_COLOR;
+  withClip(cx, 0, e.header, e.width, bodyH, () => {
+    if (e.hover >= 0) drawRowHover(cx, e.rowTop(e.hover), e.width, e.options.rowHeight, theme.text);
+    if (e.selection) drawSelection(cx, e.selection.from, e.selection.to, e.header, bodyH, theme.selection, 0.14, false, tl.left, tl.left + tl.width);
+  });
+  if (e.miniSelection && e.mini > 2) drawSelection(cx, e.miniSelection.from, e.miniSelection.to, 1, e.mini - 2, theme.selection, 0.2, false, tl.left, tl.left + tl.width);
+  if (!e.selection && e.hover >= 0 && e.pointer.x > e.labelWidth) drawTooltip(cx, theme, e.rowLines(e.hover, errColor), e.pointer.x, e.pointer.y, e.width, e.height);
 }
