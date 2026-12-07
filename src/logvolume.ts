@@ -1,109 +1,64 @@
 /**
- * The log-volume histogram: stacked bars of lines per level over time, its axes, the bucket under the
- * pointer and a drag-to-select box. Plain TypeScript (the engine and its renderer), as `ChartEngine` is.
+ * Log-volume histogram engine and Canvas 2D renderer: stacked level bars, axes, hover and drag selection.
+ * Pure TypeScript, zero NSH imports.
  */
-import { drawTooltip, r1, RectBatch, type TooltipLine } from "./draw";
+import { crisp, drawSelection, drawTooltip, fillBg, inRect, r1, RectBatch, Viewport1D, type TooltipLine } from "./draw";
 import { LOG_LEVEL_COLORS, type LogFilter, type LogHistogram, type LogLevel, type LogStore } from "./logs";
-import { fontOf, measureCached, type Ctx2D, type PathFactory } from "./render";
+import { drawXAxisTicks, fontOf, type Ctx2D, type PathFactory } from "./render";
 import { formatTimeFull, formatValue, timeStep, timeTicks, valueTicks, type Tick, type TimeZone } from "./scale";
 import type { ChartTheme } from "./types";
 
-/** Bars are stacked most severe at the bottom, where the eye finds them. */
 const STACK: readonly LogLevel[] = ["fatal", "error", "warn", "info", "debug", "trace"];
 const STACK_TOP_DOWN: readonly LogLevel[] = [...STACK].reverse();
 
 export class LogVolumeEngine {
-  width = 0;
-  height = 0;
-  x0 = 0;
-  x1 = 1;
-  yMax = 1;
+  private view = new Viewport1D();
+  width = 0; height = 0; yMax = 1;
   plot = { left: 0, top: 4, width: 0, height: 0 };
   hist: LogHistogram | null = null;
-  xTicks: Tick[] = [];
-  yTicks: number[] = [];
-  timeZone: TimeZone = "local";
-  fontSize = 11;
+  xTicks: Tick[] = []; yTicks: number[] = [];
+  timeZone: TimeZone = "local"; fontSize = 11;
   colors: Record<LogLevel, string> = { ...LOG_LEVEL_COLORS };
-  /** The bucket under the pointer, or -1. */
-  hover = -1;
-  hoverY = 0;
-  /** Where the pointer is across the plot, so the hovered bucket can be found again after an update. */
-  hoverX = 0;
-  /** A drag in progress, in points. */
+  hover = -1; hoverY = 0; hoverX = 0;
   selection: { from: number; to: number } | null = null;
-  /** The range the list is narrowed to, drawn shaded. */
   range: [number, number] | null = null;
   measure: (text: string) => number = (t) => t.length * 6;
 
-  setSize(width: number, height: number) {
-    this.width = width;
-    this.height = height;
-  }
+  get x0() { return this.view.v0; } set x0(v: number) { this.view.v0 = v; }
+  get x1() { return this.view.v1; } set x1(v: number) { this.view.v1 = v; }
+  setSize(width: number, height: number) { this.width = width; this.height = height; }
+  toPx(t: number) { return this.view.toPx(t, this.plot.left, this.plot.width); }
+  fromPx(px: number) { return this.view.fromPx(px, this.plot.left, this.plot.width); }
+  toPy(v: number) { return this.plot.top + this.plot.height - (v / this.yMax) * this.plot.height; }
+  inPlot(x: number, y: number) { return inRect(x, y, this.plot); }
 
-  /** Buckets the store's lines over [x0, x1] for about one bar every 6 points. */
   update(store: LogStore, filter: LogFilter, x0: number, x1: number) {
-    if (!(x1 > x0)) {
-      x0 -= 30_000;
-      x1 += 30_000;
-    }
-    this.x0 = x0;
-    this.x1 = x1;
+    if (!isFinite(x0) || !isFinite(x1)) { x0 = 0; x1 = 60_000; }
+    else if (x0 > x1) { const t = x0; x0 = x1; x1 = t; }
+    if (x0 === x1) { x0 -= 30_000; x1 += 30_000; }
+    this.view.v0 = x0; this.view.v1 = x1;
     const h = Math.max(1, this.height - 4 - Math.round(this.fontSize * 1.9));
-    const estLeft = Math.round(this.measure("0000") + 8);
-    const estWidth = Math.max(1, this.width - estLeft - 4);
-    let step = timeStep((x1 - x0) / Math.max(1, estWidth / 6));
     const histFilter = { levels: filter.levels, text: filter.text };
-    this.hist = store.histogram(x0, x1, step, histFilter);
-    const computeY = () => {
-      const top = Math.max(1, this.hist!.max);
+    const stepFor = (w: number) => timeStep((x1 - x0) / Math.max(1, w / 6));
+    let step = stepFor(Math.max(1, this.width - Math.round(this.measure("0000") + 8) - 4));
+    const layoutY = (s: number) => {
+      this.hist = store.histogram(x0, x1, s, histFilter);
+      const top = Math.max(1, this.hist.max);
       this.yTicks = valueTicks(0, top, h, 22).filter((v) => v === Math.round(v));
-      this.yMax = Math.max(top, this.yTicks.length ? this.yTicks[this.yTicks.length - 1] : top);
-      let labelW = this.measure("0");
-      for (const v of this.yTicks) {
-        if (v === 0) continue;
-        labelW = Math.max(labelW, this.measure(formatValue(v, "short")));
-      }
-      return Math.ceil(labelW + 10);
+      this.yMax = Math.max(top, this.yTicks[this.yTicks.length - 1] ?? top);
+      let w = this.measure("0");
+      for (const v of this.yTicks) if (v !== 0) w = Math.max(w, this.measure(formatValue(v, "short")));
+      const left = Math.ceil(w + 10);
+      return { left, width: Math.max(1, this.width - left - 4) };
     };
-    let left = computeY();
-    let plotWidth = Math.max(1, this.width - left - 4);
-    const finalStep = timeStep((x1 - x0) / Math.max(1, plotWidth / 6));
-    if (finalStep !== step) {
-      step = finalStep;
-      this.hist = store.histogram(x0, x1, step, histFilter);
-      left = computeY();
-      plotWidth = Math.max(1, this.width - left - 4);
-    }
-    this.plot = {
-      left,
-      top: 4,
-      width: plotWidth,
-      height: h,
-    };
-    this.xTicks = timeTicks(x0, x1, this.plot.width, 90, this.timeZone).ticks;
-    // The buckets were just made again (lines streamed in, the window slid): what is under a still pointer?
-    if (this.hover >= 0) this.hover = this.inPlot(this.hoverX, this.plot.top + 1) ? this.bucketAt(this.hoverX) : -1;
+    let box = layoutY(step);
+    const finalStep = stepFor(box.width);
+    if (finalStep !== step) box = layoutY(finalStep);
+    this.plot = { left: box.left, top: 4, width: box.width, height: h };
+    this.xTicks = timeTicks(x0, x1, box.width, 90, this.timeZone).ticks;
+    if (this.hover >= 0) this.hover = this.inPlot(this.hoverX, 5) ? this.bucketAt(this.hoverX) : -1;
   }
 
-  toPx(t: number) {
-    return this.plot.left + ((t - this.x0) / (this.x1 - this.x0)) * this.plot.width;
-  }
-
-  fromPx(px: number) {
-    return this.x0 + ((px - this.plot.left) / this.plot.width) * (this.x1 - this.x0);
-  }
-
-  toPy(v: number) {
-    return this.plot.top + this.plot.height - (v / this.yMax) * this.plot.height;
-  }
-
-  inPlot(x: number, y: number) {
-    const p = this.plot;
-    return x >= p.left && x <= p.left + p.width && y >= p.top && y <= p.top + p.height;
-  }
-
-  /** The bucket at x points, or -1. */
   bucketAt(x: number) {
     const h = this.hist;
     if (!h || x < this.plot.left || x > this.plot.left + this.plot.width) return -1;
@@ -111,131 +66,60 @@ export class LogVolumeEngine {
     return k >= 0 && k < h.buckets ? k : -1;
   }
 
-  /** The range a finished drag selected, or null for a click. */
   endSelection(): [number, number] | null {
-    const s = this.selection;
-    this.selection = null;
-    if (!s || Math.abs(s.to - s.from) < 4) return null;
-    const a = this.fromPx(Math.max(this.plot.left, Math.min(s.from, s.to)));
-    const b = this.fromPx(Math.min(this.plot.left + this.plot.width, Math.max(s.from, s.to)));
-    return b > a ? [a, b] : null;
+    const s = this.selection; this.selection = null;
+    return this.view.selectionRange(s, this.plot.left, this.plot.width);
   }
 
-  /** What the tooltip says for bucket k: its time and total, then each level's count (two lines: the panel is short). */
   bucketLines(k: number): TooltipLine[] {
     const h = this.hist;
     if (!h || k < 0 || k >= h.buckets) return [];
-    const t = h.t0 + k * h.step;
-    let total = 0;
-    const parts: string[] = [];
-    for (const l of STACK_TOP_DOWN) {
-      const c = h.counts[l][k];
-      total += c;
-      if (c > 0) parts.push(`${l} ${c.toLocaleString()}`);
-    }
+    let total = 0; const parts: string[] = [];
+    for (const l of STACK_TOP_DOWN) { const c = h.counts[l][k]; total += c; if (c > 0) parts.push(`${l} ${c.toLocaleString()}`); }
     return [
-      { text: `${formatTimeFull(t, h.step, this.timeZone)} · ${total.toLocaleString()} line${total === 1 ? "" : "s"}` },
+      { text: `${formatTimeFull(h.t0 + k * h.step, h.step, this.timeZone)} · ${total.toLocaleString()} line${total === 1 ? "" : "s"}` },
       { text: parts.length ? parts.join(" · ") : "none", muted: true },
     ];
   }
 }
 
-/** The bars, the grid and the axes. */
 export function renderLogVolume(cx: Ctx2D, e: LogVolumeEngine, theme: ChartTheme, path: PathFactory) {
-  const { plot } = e;
-  const font = fontOf(theme);
-  const bottom = plot.top + plot.height;
-  if (theme.background) {
-    cx.fillStyle = theme.background;
-    cx.fillRect(0, 0, e.width, e.height);
-  }
+  const { plot } = e, font = fontOf(theme), right = plot.left + plot.width, bottom = plot.top + plot.height;
+  fillBg(cx, theme.background, e.width, e.height);
   let grid = "";
-  for (const v of e.yTicks) {
-    const y = Math.round(e.toPy(v)) + 0.5;
-    grid += `M${plot.left} ${y}H${plot.left + plot.width}`;
-  }
-  if (grid) {
-    cx.strokeStyle = theme.grid;
-    cx.lineWidth = 1;
-    cx.stroke(path(grid));
-  }
-  if (e.range) {
-    const a = Math.max(plot.left, e.toPx(e.range[0]));
-    const b = Math.min(plot.left + plot.width, e.toPx(e.range[1]));
-    if (b > a) {
-      cx.globalAlpha = 0.1;
-      cx.fillStyle = theme.selection;
-      cx.fillRect(r1(a), plot.top, r1(b - a), plot.height);
-      cx.globalAlpha = 1;
-    }
-  }
+  for (const v of e.yTicks) grid += `M${plot.left} ${crisp(e.toPy(v))}H${right}`;
+  if (grid) { cx.strokeStyle = theme.grid; cx.lineWidth = 1; cx.stroke(path(grid)); }
+  if (e.range) drawSelection(cx, e.toPx(e.range[0]), e.toPx(e.range[1]), plot.top, plot.height, theme.selection, 0.1, false, plot.left, right);
   const h = e.hist;
   if (h) {
-    const bars = new RectBatch();
-    const bw = (h.step / (e.x1 - e.x0)) * plot.width;
-    const gap = bw > 4 ? 1 : 0;
-    const errColor = e.colors.error === LOG_LEVEL_COLORS.error && theme.error ? theme.error : e.colors.error;
+    const bars = new RectBatch(), kx = plot.width / (e.x1 - e.x0), bw = h.step * kx, gap = bw > 4 ? 1 : 0, ky = plot.height / e.yMax;
+    const err = e.colors.error === LOG_LEVEL_COLORS.error && theme.error ? theme.error : e.colors.error;
+    const cols = STACK.map((lv) => h.counts[lv]), colors = STACK.map((lv) => (lv === "error" ? err : e.colors[lv]));
     for (let k = 0; k < h.buckets; k++) {
-      const x = e.toPx(h.t0 + k * h.step);
-      const l = Math.max(plot.left, x);
-      const rr = Math.min(plot.left + plot.width, x + bw - gap);
+      const x = plot.left + (h.t0 + k * h.step - e.x0) * kx, l = Math.max(plot.left, x), rr = Math.min(right, x + bw - gap);
       if (rr <= l) continue;
-      let acc = 0;
-      let curBottom = bottom;
-      for (const lv of STACK) {
-        const c = h.counts[lv][k];
-        if (!c) continue;
+      let acc = 0, curBottom = bottom;
+      for (let li = 0; li < 6; li++) {
+        const c = cols[li][k]; if (!c) continue;
         acc += c;
-        const idealTop = e.toPy(acc);
-        const top = Math.max(plot.top, Math.min(curBottom - 1, idealTop));
-        const drawH = curBottom - top;
-        if (drawH > 0) bars.add(lv === "error" ? errColor : e.colors[lv], l, top, rr - l, drawH);
+        const top = Math.max(plot.top, Math.min(curBottom - 1, bottom - acc * ky));
+        if (curBottom > top) bars.add(colors[li], l, top, rr - l, curBottom - top);
         curBottom = top;
       }
     }
     bars.fill(cx, path, 0.85);
   }
-  cx.font = font;
-  cx.fillStyle = theme.muted;
-  cx.textAlign = "right";
-  cx.textBaseline = "middle";
-  for (const v of e.yTicks) {
-    if (v === 0) continue;
-    cx.fillText(formatValue(v, "short"), plot.left - 6, r1(e.toPy(v)));
-  }
-  cx.textAlign = "center";
-  cx.textBaseline = "top";
-  let lastRight = -Infinity;
-  for (const t of e.xTicks) {
-    const w = measureCached(cx, font, t.label);
-    const x = Math.max(w / 2 + 1, Math.min(e.width - w / 2 - 1, e.toPx(t.value)));
-    if (x - w / 2 < lastRight + 8) continue;
-    cx.fillText(t.label, r1(x), bottom + Math.round(theme.fontSize * 0.5));
-    lastRight = x + w / 2;
-  }
+  cx.font = font; cx.fillStyle = theme.muted; cx.textAlign = "right"; cx.textBaseline = "middle";
+  for (const v of e.yTicks) if (v !== 0) cx.fillText(formatValue(v, "short"), plot.left - 6, r1(e.toPy(v)));
+  drawXAxisTicks(cx, e.xTicks, (v) => e.toPx(v), bottom + Math.round(theme.fontSize * 0.5), e.width, font);
 }
 
-/** The hovered bucket, the drag box and the tooltip. */
 export function renderLogVolumeOverlay(cx: Ctx2D, e: LogVolumeEngine, theme: ChartTheme) {
-  const { plot } = e;
-  const s = e.selection;
-  if (s) {
-    const a = Math.max(plot.left, Math.min(s.from, s.to));
-    const b = Math.min(plot.left + plot.width, Math.max(s.from, s.to));
-    cx.globalAlpha = 0.16;
-    cx.fillStyle = theme.selection;
-    cx.fillRect(r1(a), plot.top, r1(b - a), plot.height);
-    cx.globalAlpha = 1;
-  }
-  const h = e.hist;
+  const { plot } = e, right = plot.left + plot.width, s = e.selection, h = e.hist;
+  if (s) drawSelection(cx, s.from, s.to, plot.top, plot.height, theme.selection, 0.16, false, plot.left, right);
   if (!h || e.hover < 0) return;
-  const x = e.toPx(h.t0 + e.hover * h.step);
-  const bw = (h.step / (e.x1 - e.x0)) * plot.width;
-  const l = Math.max(plot.left, x);
-  const rr = Math.min(plot.left + plot.width, x + bw);
-  cx.globalAlpha = 0.1;
-  cx.fillStyle = theme.text;
-  cx.fillRect(r1(l), plot.top, r1(Math.max(1, rr - l)), plot.height);
-  cx.globalAlpha = 1;
+  const x = e.toPx(h.t0 + e.hover * h.step), bw = (h.step / (e.x1 - e.x0)) * plot.width;
+  const l = Math.max(plot.left, x), rr = Math.min(right, x + bw);
+  drawSelection(cx, l, Math.max(l + 1, rr), plot.top, plot.height, theme.text, 0.1);
   if (!s) drawTooltip(cx, theme, e.bucketLines(e.hover), (l + rr) / 2, e.hoverY, e.width, e.height);
 }
