@@ -6,29 +6,16 @@ import { formatValue } from "./scale";
 import { TraceModel, type Span } from "./traces";
 import type { ChartTheme } from "./types";
 
-export interface ServiceNode {
-  service: string; requests: number; errors: number; p50: number; p95: number; rate: number; entry: boolean;
-}
-export interface ServiceEdge {
-  from: string; to: string; calls: number; errors: number; p50: number; p95: number; rate: number;
-}
-export interface ServiceGraph {
-  nodes: ServiceNode[]; edges: ServiceEdge[]; traces: number; seconds: number;
-}
+export interface ServiceNode { service: string; requests: number; errors: number; p50: number; p95: number; rate: number; entry: boolean; }
+export interface ServiceEdge { from: string; to: string; calls: number; errors: number; p50: number; p95: number; rate: number; }
+export interface ServiceGraph { nodes: ServiceNode[]; edges: ServiceEdge[]; traces: number; seconds: number; }
 export interface ServiceMapOptions { errorThreshold: number; edgeLabels: boolean; }
-export interface PlacedNode {
-  node: ServiceNode; index: number; layer: number; color: string; x: number; y: number; w: number; h: number;
-}
-export interface PlacedEdge {
-  edge: ServiceEdge; index: number; from: PlacedNode; to: PlacedNode;
-  pts: [number, number, number, number, number, number, number, number]; back: boolean;
-}
-
+export interface PlacedNode { node: ServiceNode; index: number; layer: number; color: string; x: number; y: number; w: number; h: number; }
+export interface PlacedEdge { edge: ServiceEdge; index: number; from: PlacedNode; to: PlacedNode; pts: [number, number, number, number, number, number, number, number]; back: boolean; }
 interface Acc { first: number; n: number; errors: number; durations: number[]; entry: boolean }
 
-function quantile(sorted: Float64Array, q: number) {
-  return sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))] : NaN;
-}
+const quantile = (sorted: Float64Array, q: number) =>
+  sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))] : NaN;
 
 function record(a: Acc, s: Span) {
   if (Number.isFinite(s.start) && s.start < a.first) a.first = s.start;
@@ -37,10 +24,8 @@ function record(a: Acc, s: Span) {
   if (Number.isFinite(s.duration)) a.durations.push(s.duration);
 }
 
-/** Builds the graph from traces: each one its spans, or a `TraceModel`. */
 export function serviceGraph(traces: Iterable<readonly Span[] | TraceModel>): ServiceGraph {
-  const nodes = new Map<string, Acc>();
-  const edges = new Map<string, Acc & { from: string; to: string }>();
+  const nodes = new Map<string, Acc>(), edges = new Map<string, Acc & { from: string; to: string }>();
   let count = 0, t0 = Infinity, t1 = -Infinity;
   const getNode = (svc: string) => {
     let a = nodes.get(svc);
@@ -53,15 +38,13 @@ export function serviceGraph(traces: Iterable<readonly Span[] | TraceModel>): Se
     count++;
     const byId = isModel ? null : new Map<string, Span>();
     let start = Infinity;
-    for (let i = 0; i < spans.length; i++) {
-      const s = spans[i];
+    for (const s of spans) {
       if (byId) byId.set(s.spanId, s);
       if (Number.isFinite(s.start) && s.start < start) start = s.start;
     }
     if (Number.isFinite(start)) { if (start < t0) t0 = start; if (start > t1) t1 = start; }
     const entered = new Set<string>(), fallback = new Map<string, Span>();
-    for (let i = 0; i < spans.length; i++) {
-      const s = spans[i];
+    for (const s of spans) {
       const p = isModel ? tr.parent(s) : (s.parentId !== undefined && s.parentId !== s.spanId ? byId!.get(s.parentId) : undefined);
       if (p && p.service === s.service) {
         const prev = fallback.get(s.service);
@@ -76,11 +59,7 @@ export function serviceGraph(traces: Iterable<readonly Span[] | TraceModel>): Se
       if (!edge) edges.set(key, (edge = { from: p.service, to: s.service, first: Infinity, n: 0, errors: 0, durations: [], entry: false }));
       record(edge, s);
     }
-    // Services appearing only in intra-service cycles still enter the graph (no dropped nodes or dangling edges).
-    for (const [svc, s] of fallback) {
-      if (entered.has(svc)) continue;
-      const node = getNode(svc); record(node, s); node.entry = true;
-    }
+    for (const [svc, s] of fallback) if (!entered.has(svc)) { const node = getNode(svc); record(node, s); node.entry = true; }
   }
   const seconds = count > 1 && Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0 ? (t1 - t0) / 1000 : 0;
   const stats = (a: Acc) => {
@@ -94,18 +73,21 @@ export function serviceGraph(traces: Iterable<readonly Span[] | TraceModel>): Se
   };
 }
 
+function bezier(p: PlacedEdge["pts"], t: number): [number, number] {
+  const u = 1 - t, a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+  return [a * p[0] + b * p[2] + c * p[4] + d * p[6], a * p[1] + b * p[3] + c * p[5] + d * p[7]];
+}
+
 export class ServiceMapEngine {
   width = 0; height = 0; selected = -1; hoverNode = -1; hoverEdge = -1; compact = false; pinned = false; fontSize = 11;
   options: ServiceMapOptions = { errorThreshold: 0.01, edgeLabels: true };
   graph: ServiceGraph = { nodes: [], edges: [], traces: 0, seconds: 0 };
-  nodes: PlacedNode[] = []; edges: PlacedEdge[] = [];
-  pointer = { x: 0, y: 0 }; errorColor = ERROR_COLOR;
+  nodes: PlacedNode[] = []; edges: PlacedEdge[] = []; pointer = { x: 0, y: 0 }; errorColor = ERROR_COLOR;
   measure: (t: string) => number = (t) => t.length * 6;
-  private layers: number[][] = []; private layerOf: number[] = [];
-  private nodeIndex = new Map<string, number>(); private backEdges = new Set<number>();
-  private adj: Set<number>[] = []; private outPlaced: PlacedEdge[][] = []; private inPlaced: PlacedEdge[][] = [];
-  private edgeBoxes: [number, number, number, number][] = [];
-  private palette: readonly string[] = []; private laidKey = "";
+  private layers: number[][] = []; private layerOf: number[] = []; private nodeIndex = new Map<string, number>();
+  private backEdges = new Set<number>(); private adj: Set<number>[] = [];
+  private outPlaced: PlacedEdge[][] = []; private inPlaced: PlacedEdge[][] = [];
+  private edgeBoxes: [number, number, number, number][] = []; private palette: readonly string[] = []; private laidKey = "";
 
   setGraph(graph: ServiceGraph, palette: readonly string[]) {
     const prev = this.selected >= 0 ? this.graph.nodes[this.selected]?.service : undefined;
@@ -113,12 +95,12 @@ export class ServiceMapEngine {
     this.nodes = []; this.edges = []; this.adj = []; this.outPlaced = []; this.inPlaced = []; this.edgeBoxes = [];
     this.rank();
     this.selected = prev === undefined ? -1 : this.indexOf(prev);
-    this.hoverNode = -1; this.hoverEdge = -1; this.laidKey = "";
+    this.hoverNode = this.hoverEdge = -1; this.laidKey = "";
   }
 
   setPalette(palette: readonly string[]) { this.palette = palette; for (const n of this.nodes) n.color = palette[n.index % palette.length]; }
   setSize(width: number, height: number) { this.width = width; this.height = height; }
-  indexOf(service: string) { const i = this.nodeIndex.get(service); return i !== undefined ? i : this.graph.nodes.findIndex((n) => n.service === service); }
+  indexOf(service: string) { return this.nodeIndex.get(service) ?? this.graph.nodes.findIndex((n) => n.service === service); }
 
   private rank() {
     const g = this.graph, n = g.nodes.length, idx = new Map(g.nodes.map((s, i) => [s.service, i]));
@@ -137,7 +119,6 @@ export class ServiceMapEngine {
         const last = stV.length - 1, v = stV[last], k = stK[last];
         if (k < out[v].length) {
           const ei = out[v][stK[last]++], w = eTo[ei];
-          if (w < 0) continue;
           if (state[w] === 1) back.add(ei);
           else if (state[w] === 0) { state[w] = 1; stV.push(w); stK.push(0); }
         } else { state[v] = 2; stV.pop(); stK.pop(); }
@@ -153,7 +134,7 @@ export class ServiceMapEngine {
       const v = queue[q];
       for (const ei of out[v]) {
         if (back.has(ei)) continue;
-        const w = eTo[ei]; if (w < 0) continue;
+        const w = eTo[ei];
         if (layer[v] + 1 > layer[w]) layer[w] = layer[v] + 1;
         if (--indeg[w] === 0) queue.push(w);
       }
@@ -161,7 +142,6 @@ export class ServiceMapEngine {
     this.layerOf = layer;
     const layers: number[][] = [];
     for (let i = 0; i < n; i++) (layers[layer[i]] ??= []).push(i);
-    for (let l = 0; l < layers.length; l++) layers[l] ??= [];
     if (layers.length > 1) {
       const pos = new Float64Array(n), bary = new Float64Array(n);
       for (const ls of layers) for (let k = 0; k < ls.length; k++) pos[ls[k]] = k;
@@ -170,8 +150,8 @@ export class ServiceMapEngine {
         for (let l = start; l !== end; l += step) {
           const ls = layers[l];
           for (const v of ls) {
-            const es = down ? into[v] : out[v]; let sum = 0, cnt = 0;
-            for (const ei of es) if (!back.has(ei)) { sum += pos[down ? eFrom[ei] : eTo[ei]]; cnt++; }
+            let sum = 0, cnt = 0;
+            for (const ei of down ? into[v] : out[v]) if (!back.has(ei)) { sum += pos[down ? eFrom[ei] : eTo[ei]]; cnt++; }
             bary[v] = cnt ? sum / cnt : pos[v];
           }
           ls.sort((a, b) => bary[a] - bary[b] || a - b);
@@ -222,9 +202,14 @@ export class ServiceMapEngine {
     this.edgeBoxes = [];
     this.edges = validEdges.map(({ edge, fi, ti, back }, index) => {
       const from = this.nodes[fi], to = this.nodes[ti];
-      const pts: PlacedEdge["pts"] = !back
-        ? (() => { const x1 = from.x + from.w, y1 = from.y + from.h / 2, x2 = to.x - 6, y2 = to.y + to.h / 2, dx = Math.max(20, (x2 - x1) / 2); return [x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2]; })()
-        : (() => { const x1 = from.x + from.w * 0.6, y1 = from.y + from.h, x2 = to.x + to.w * 0.4, y2 = to.y + to.h + 6, low = minLow + backIdx++ * backStep; return [x1, y1, x1, low, x2, low, x2, y2]; })();
+      let pts: PlacedEdge["pts"];
+      if (!back) {
+        const x1 = from.x + from.w, y1 = from.y + from.h / 2, x2 = to.x - 6, y2 = to.y + to.h / 2, dx = Math.max(20, (x2 - x1) / 2);
+        pts = [x1, y1, x1 + dx, y1, x2 - dx, y2, x2, y2];
+      } else {
+        const x1 = from.x + from.w * 0.6, y1 = from.y + from.h, x2 = to.x + to.w * 0.4, y2 = to.y + to.h + 6, low = minLow + backIdx++ * backStep;
+        pts = [x1, y1, x1, low, x2, low, x2, y2];
+      }
       const pe: PlacedEdge = { edge, index, from, to, pts, back };
       this.adj[fi].add(ti); this.adj[ti].add(fi); this.outPlaced[fi].push(pe); this.inPlaced[ti].push(pe);
       this.edgeBoxes.push([Math.min(pts[0], pts[2], pts[4], pts[6]), Math.min(pts[1], pts[3], pts[5], pts[7]), Math.max(pts[0], pts[2], pts[4], pts[6]), Math.max(pts[1], pts[3], pts[5], pts[7])]);
@@ -244,9 +229,7 @@ export class ServiceMapEngine {
       if (x < box[0] - 5 || x > box[2] + 5 || y < box[1] - 5 || y > box[3] + 5) continue;
       const p = this.edges[i].pts; let px = p[0], py = p[1];
       for (let k = 1; k <= 20; k++) {
-        const t = k * 0.05, u = 1 - t, a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
-        const qx = a * p[0] + b * p[2] + c * p[4] + d * p[6], qy = a * p[1] + b * p[3] + c * p[5] + d * p[7];
-        const dx = qx - px, dy = qy - py, l = dx * dx + dy * dy;
+        const [qx, qy] = bezier(p, k * 0.05), dx = qx - px, dy = qy - py, l = dx * dx + dy * dy;
         const s = l ? Math.max(0, Math.min(1, ((x - px) * dx + (y - py) * dy) / l)) : 0;
         const ex = x - (px + s * dx), ey = y - (py + s * dy), d2 = ex * ex + ey * ey;
         if (d2 < bestD2) { bestD2 = d2; best = this.edges[i].index; }
@@ -269,7 +252,7 @@ export class ServiceMapEngine {
     if (s < 0) return this.layers[0]?.[0] ?? -1;
     if (dir === "up" || dir === "down") {
       const ls = this.layers[this.layerOf[s]];
-      return ls && ls.length ? ls[Math.max(0, Math.min(ls.length - 1, ls.indexOf(s) + (dir === "down" ? 1 : -1)))] : -1;
+      return ls?.length ? ls[Math.max(0, Math.min(ls.length - 1, ls.indexOf(s) + (dir === "down" ? 1 : -1)))] : -1;
     }
     const list = dir === "right" ? this.outPlaced[s] : this.inPlaced[s];
     if (!list) return s;
@@ -303,24 +286,16 @@ export class ServiceMapEngine {
   }
 }
 
-function bezier(p: PlacedEdge["pts"], t: number): [number, number] {
-  const u = 1 - t, a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
-  return [a * p[0] + b * p[2] + c * p[4] + d * p[6], a * p[1] + b * p[3] + c * p[5] + d * p[7]];
-}
-
 function arrow(p: PlacedEdge["pts"], size: number) {
-  const x = p[6], y = p[7]; let dx = x - p[4], dy = y - p[5];
-  const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
-  const tx = x + dx * 6, ty = y + dy * 6, bx = tx - dx * size, by = ty - dy * size, nx = -dy * size * 0.55, ny = dx * size * 0.55;
+  let dx = p[6] - p[4], dy = p[7] - p[5]; const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+  const tx = p[6] + dx * 6, ty = p[7] + dy * 6, bx = tx - dx * size, by = ty - dy * size, nx = -dy * size * 0.55, ny = dx * size * 0.55;
   return `M${r1(tx)} ${r1(ty)}L${r1(bx + nx)} ${r1(by + ny)}L${r1(bx - nx)} ${r1(by - ny)}Z`;
 }
 
 export function renderServiceMap(cx: Ctx2D, e: ServiceMapEngine, theme: ChartTheme, path: PathFactory) {
   e.layout(theme.fontSize);
   const red = theme.error ?? ERROR_COLOR, font = fontOf(theme), fs = theme.fontSize;
-  e.errorColor = red;
-  fillBg(cx, theme.background, e.width, e.height);
-  cx.font = font;
+  e.errorColor = red; fillBg(cx, theme.background, e.width, e.height); cx.font = font;
   if (!e.nodes.length) { cx.fillStyle = theme.muted; cx.textAlign = "center"; cx.textBaseline = "middle"; cx.fillText("No services", r1(e.width / 2), r1(e.height / 2)); return; }
   const maxCalls = e.edges.reduce((m, x) => Math.max(m, x.edge.calls), 1);
   cx.lineCap = "round";
@@ -343,16 +318,14 @@ export function renderServiceMap(cx: Ctx2D, e: ServiceMapEngine, theme: ChartThe
     const placed: [number, number, number, number][] = [];
     for (const x of e.edges.filter((x) => e.edgeLit(x.index)).sort((a, b) => b.edge.calls - a.edge.calls)) {
       const d = x.edge, text = d.rate === d.rate ? `${formatValue(d.rate, "short")}/s` : d.calls.toLocaleString(), w = measureCached(cx, lblFont, text) + 6;
-      let at: [number, number] | null = null;
       for (const t of [0.5, 0.72, 0.28]) {
         const [px, py] = bezier(x.pts, t), x0 = px - w / 2, y0 = py - lh / 2, x1 = px + w / 2, y1 = py + lh / 2;
-        if (!placed.some((b) => x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]) && !e.nodes.some((p) => x0 < p.x + p.w && x1 > p.x && y0 < p.y + p.h && y1 > p.y)) {
-          placed.push([x0, y0, x1, y1]); at = [px, py]; break;
-        }
+        if (placed.some((b) => x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]) || e.nodes.some((p) => x0 < p.x + p.w && x1 > p.x && y0 < p.y + p.h && y1 > p.y)) continue;
+        placed.push([x0, y0, x1, y1]);
+        cx.globalAlpha = 0.9; cx.fillStyle = theme.surface; cx.fillRect(r1(x0), r1(py - fs * 0.6), r1(w), r1(lh));
+        cx.globalAlpha = 1; cx.fillStyle = e.failing(d.errors, d.calls) ? red : theme.muted; cx.fillText(text, r1(px), r1(py));
+        break;
       }
-      if (!at) continue;
-      cx.globalAlpha = 0.9; cx.fillStyle = theme.surface; cx.fillRect(r1(at[0] - w / 2), r1(at[1] - fs * 0.6), r1(w), r1(lh));
-      cx.globalAlpha = 1; cx.fillStyle = e.failing(d.errors, d.calls) ? red : theme.muted; cx.fillText(text, r1(at[0]), r1(at[1]));
     }
     cx.font = font;
   }
@@ -365,8 +338,7 @@ export function renderServiceMap(cx: Ctx2D, e: ServiceMapEngine, theme: ChartThe
     roundRectPath(cx, p.x + 0.5, p.y + 0.5, p.w - 1, p.h - 1, 6); cx.stroke();
     const narrow = p.w < 90, tx = p.x + (narrow ? 9 : 13), room = p.x + p.w - (narrow ? 4 : 8) - tx;
     cx.fillStyle = p.color; cx.fillRect(p.x + (narrow ? 3 : 4), p.y + 6, 3, p.h - 12);
-    const ty = p.y + (p.h - lh * (e.compact ? 1 : 2) + (lh - fs)) / 2;
-    const share = n.errors ? formatValue(n.errors / n.requests, "percentunit") : "";
+    const ty = p.y + (p.h - lh * (e.compact ? 1 : 2) + (lh - fs)) / 2, share = n.errors ? formatValue(n.errors / n.requests, "percentunit") : "";
     cx.textAlign = "left"; cx.textBaseline = "top";
     if (e.compact) {
       const shareW = share ? measureCached(cx, font, share) + 6 : 0;
@@ -380,7 +352,8 @@ export function renderServiceMap(cx: Ctx2D, e: ServiceMapEngine, theme: ChartThe
     const rate = n.rate === n.rate ? `${formatValue(n.rate, "short")}/s` : n.requests.toLocaleString(), full = `${rate} · ${formatValue(n.p95, "ms")}`;
     const main = measureCached(cx, font, full) + errW <= room ? full : measureCached(cx, font, rate) + errW <= room ? rate : fitText(cx, font, rate, room);
     cx.fillStyle = theme.muted; cx.fillText(main, r1(tx), r1(ty + lh));
-    if (err && main && measureCached(cx, font, main) + errW <= room) { cx.fillStyle = red; cx.fillText(err, r1(tx + measureCached(cx, font, main)), r1(ty + lh)); }
+    const mainW = main ? measureCached(cx, font, main) : 0;
+    if (err && main && mainW + errW <= room) { cx.fillStyle = red; cx.fillText(err, r1(tx + mainW), r1(ty + lh)); }
   }
   cx.globalAlpha = 1;
 }

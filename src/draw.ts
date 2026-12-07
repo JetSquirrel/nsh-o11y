@@ -1,28 +1,22 @@
-/**
- * Pure-TS shared foundation for engines and canvas renderers: binary search, pub/sub store base,
- * scroll/viewport state, batched rectangles, text fitting, tooltips, and canvas chrome helpers.
- */
+/** Pure-TS shared foundation for engines and canvas renderers: binary search, pub/sub, scroll, viewport, batched rects, tooltips. */
 import { fontOf, measureCached, type Ctx2D, type PathFactory } from "./render";
 import type { ChartTheme } from "./types";
 
-export function r1(v: number): number { return Math.round(v * 10) / 10; }
-export function crisp(v: number): number { return Math.round(v) + 0.5; }
+export const r1 = (v: number) => Math.round(v * 10) / 10;
+export const crisp = (v: number) => Math.round(v) + 0.5;
 
-/** Binary search in `[0, len)`: first index where `pred(i)` is true, or `len`. */
 export function bsearch(len: number, pred: (i: number) => boolean): number {
   let lo = 0, hi = len;
   while (lo < hi) { const m = (lo + hi) >>> 1; if (pred(m)) hi = m; else lo = m + 1; }
   return lo;
 }
 
-/** Zero-closure binary search on a sorted numeric array: first index `>= target` (or `> target` when `upper`). */
 export function bsearchNum(arr: ArrayLike<number>, target: number, len = arr.length, upper = false): number {
   let lo = 0, hi = len;
   while (lo < hi) { const m = (lo + hi) >>> 1; if (upper ? arr[m] <= target : arr[m] < target) lo = m + 1; else hi = m; }
   return lo;
 }
 
-/** Pub/sub base for reactive stores: tracks `version` and notifies subscribers on change. */
 export class Observable {
   version = 0;
   protected listeners = new Set<() => void>();
@@ -40,38 +34,31 @@ export class Observable {
   }
 }
 
-/** Vertical scroll state for virtualized row/depth views. */
 export class ScrollState {
   y = 0;
-  clamp(contentH: number, viewH: number): void { this.y = Math.max(0, Math.min(Math.max(0, contentH - Math.max(0, viewH)), this.y)); }
-  by(dy: number, contentH: number, viewH: number): void { this.y += dy; this.clamp(contentH, viewH); }
-  reveal(row: number, rh: number, contentH: number, viewH: number): void {
+  clamp(contentH: number, viewH: number) { this.y = Math.max(0, Math.min(Math.max(0, contentH - Math.max(0, viewH)), this.y)); }
+  by(dy: number, contentH: number, viewH: number) { this.y += dy; this.clamp(contentH, viewH); }
+  reveal(row: number, rh: number, contentH: number, viewH: number) {
     const top = row * rh;
     if (top < this.y) this.y = top;
     else if (top + rh > this.y + viewH) this.y = top + rh - viewH;
     this.clamp(contentH, viewH);
   }
-  rowAt(py: number, header: number, rh: number, count: number): number {
+  rowAt(py: number, header: number, rh: number, count: number) {
     if (py < header) return -1;
     const i = Math.floor((py - header + this.y) / rh);
     return i >= 0 && i < count ? i : -1;
   }
-  rowTop(i: number, header: number, rh: number): number { return header + i * rh - this.y; }
+  rowTop(i: number, header: number, rh: number) { return header + i * rh - this.y; }
   visibleRange(count: number, rh: number, viewH: number): [number, number] {
     return [Math.max(0, Math.floor(this.y / rh)), Math.min(count - 1, Math.ceil((this.y + Math.max(0, viewH)) / rh))];
   }
 }
 
-/** 1D linear mapper between domain `[v0, v1]` and pixel span `[left, left + width]`. */
 export class Viewport1D {
   v0 = 0; v1 = 1;
-  toPx(v: number, left: number, width: number): number {
-    const span = this.v1 - this.v0;
-    return span === 0 ? left : left + ((v - this.v0) / span) * width;
-  }
-  fromPx(px: number, left: number, width: number): number {
-    return width === 0 ? this.v0 : this.v0 + ((px - left) / width) * (this.v1 - this.v0);
-  }
+  toPx(v: number, left: number, width: number) { const span = this.v1 - this.v0; return span === 0 ? left : left + ((v - this.v0) / span) * width; }
+  fromPx(px: number, left: number, width: number) { return width === 0 ? this.v0 : this.v0 + ((px - left) / width) * (this.v1 - this.v0); }
   zoomRange(factor: number, px: number, left: number, width: number): [number, number] | null {
     if (!(factor > 0) || !isFinite(factor)) return null;
     const at = this.fromPx(Math.max(left, Math.min(left + width, px)), left, width);
@@ -90,11 +77,9 @@ export class Viewport1D {
   }
 }
 
-export function inRect(x: number, y: number, r: { left: number; top: number; width: number; height: number }): boolean {
-  return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
-}
+export const inRect = (x: number, y: number, r: { left: number; top: number; width: number; height: number }) =>
+  x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
 
-/** `text` cut with an ellipsis to fit `max` points, or "" when not even one letter and the ellipsis fit. */
 export function fitText(cx: Pick<Ctx2D, "measureText">, font: string, text: string, max: number): string {
   if (max <= 0 || !text) return "";
   const w = measureCached(cx, font, text);
@@ -110,7 +95,14 @@ export function fitText(cx: Pick<Ctx2D, "measureText">, font: string, text: stri
 
 interface RectBucket { buf: string; count: number; chunks: string[] }
 
-/** Rectangles batched by color into tenths-of-a-point SVG paths (chunked every 64 rects). */
+export function fillBatchedPaths(cx: Ctx2D, list: readonly [string, unknown][], alpha = 1) {
+  if (!list.length) return;
+  if (alpha !== 1) cx.globalAlpha = alpha;
+  cx.save();
+  try { cx.scale(0.1, 0.1); for (let i = 0; i < list.length; i++) { cx.fillStyle = list[i][0]; cx.fill(list[i][1]); } }
+  finally { cx.restore(); if (alpha !== 1) cx.globalAlpha = 1; }
+}
+
 export class RectBatch {
   private paths = new Map<string, RectBucket>();
   private lastColor = "";
@@ -127,59 +119,49 @@ export class RectBatch {
     if (++b.count === 64) { b.chunks.push(b.buf); b.buf = ""; b.count = 0; }
   }
 
-  fill(cx: Ctx2D, path: PathFactory, alpha = 1) {
-    if (this.paths.size === 0) return;
-    if (alpha !== 1) cx.globalAlpha = alpha;
-    cx.save();
+  compile(path: PathFactory): [string, unknown][] {
+    const out: [string, unknown][] = [];
     try {
-      cx.scale(0.1, 0.1);
       for (const [color, b] of this.paths) {
         if (b.buf) b.chunks.push(b.buf);
-        cx.fillStyle = color;
-        cx.fill(path(b.chunks.length === 1 ? b.chunks[0] : b.chunks.join("")));
+        out.push([color, path(b.chunks.length === 1 ? b.chunks[0] : b.chunks.join(""))]);
       }
-    } finally {
-      cx.restore();
-      if (alpha !== 1) cx.globalAlpha = 1;
-      this.paths.clear(); this.last = null; this.lastColor = "";
-    }
+      return out;
+    } finally { this.paths.clear(); this.last = null; this.lastColor = ""; }
+  }
+
+  fill(cx: Ctx2D, path: PathFactory, alpha = 1) {
+    if (this.paths.size) fillBatchedPaths(cx, this.compile(path), alpha);
   }
 }
 
-export function fillBg(cx: Ctx2D, bg: string | null, w: number, h: number): void {
-  if (!bg) return;
-  cx.fillStyle = bg; cx.fillRect(0, 0, w, h);
-}
+export function fillBg(cx: Ctx2D, bg: string | null, w: number, h: number) { if (bg) { cx.fillStyle = bg; cx.fillRect(0, 0, w, h); } }
 
-export function withClip(cx: Ctx2D, x: number, y: number, w: number, h: number, fn: () => void): void {
+export function withClip(cx: Ctx2D, x: number, y: number, w: number, h: number, fn: () => void) {
   cx.save();
   try { cx.beginPath(); cx.rect(x, y, w, h); cx.clip(); fn(); } finally { cx.restore(); }
 }
 
-export function roundRectPath(cx: Ctx2D, x: number, y: number, w: number, h: number, r: number): void {
+export function roundRectPath(cx: Ctx2D, x: number, y: number, w: number, h: number, r: number) {
   cx.beginPath();
-  if (cx.roundRect) cx.roundRect(x, y, w, h, r);
-  else cx.rect(x, y, w, h);
+  if (cx.roundRect) cx.roundRect(x, y, w, h, r); else cx.rect(x, y, w, h);
 }
 
 export function drawSelection(
   cx: Ctx2D, from: number, to: number, top: number, height: number,
   color: string, alpha = 0.14, edges = false, minX = -Infinity, maxX = Infinity,
-): void {
+) {
   const a = Math.max(minX, Math.min(from, to)), b = Math.min(maxX, Math.max(from, to));
   if (!(b > a) && !edges) return;
-  cx.globalAlpha = alpha; cx.fillStyle = color;
-  cx.fillRect(r1(a), top, r1(Math.max(0, b - a)), height);
-  cx.globalAlpha = 1;
+  cx.globalAlpha = alpha; cx.fillStyle = color; cx.fillRect(r1(a), top, r1(Math.max(0, b - a)), height); cx.globalAlpha = 1;
   if (!edges) return;
-  cx.strokeStyle = color; cx.lineWidth = 1;
-  cx.beginPath();
+  cx.strokeStyle = color; cx.lineWidth = 1; cx.beginPath();
   cx.moveTo(crisp(a), top); cx.lineTo(crisp(a), top + height);
   cx.moveTo(crisp(b), top); cx.lineTo(crisp(b), top + height);
   cx.stroke();
 }
 
-export function drawDashedLine(cx: Ctx2D, x1: number, y1: number, x2: number, y2: number, color: string, dash: number[] = [3, 3]): void {
+export function drawDashedLine(cx: Ctx2D, x1: number, y1: number, x2: number, y2: number, color: string, dash: number[] = [3, 3]) {
   cx.strokeStyle = color; cx.lineWidth = 1; cx.setLineDash(dash);
   cx.beginPath(); cx.moveTo(x1, y1); cx.lineTo(x2, y2); cx.stroke();
   cx.setLineDash([]);
@@ -188,86 +170,72 @@ export function drawDashedLine(cx: Ctx2D, x1: number, y1: number, x2: number, y2
 export const diamondPath = (x: number, y: number, r: number) =>
   `M${r1(x)} ${r1(y - r)}L${r1(x + r)} ${r1(y)}L${r1(x)} ${r1(y + r)}L${r1(x - r)} ${r1(y)}Z`;
 
-export function drawDiamonds(cx: Ctx2D, path: PathFactory, d: string, fill: string, stroke: string, lineWidth = 1.5): void {
+export function drawDiamonds(cx: Ctx2D, path: PathFactory, d: string, fill: string, stroke: string, lineWidth = 1.5) {
   if (!d) return;
   const p = path(d);
-  cx.fillStyle = fill; cx.fill(p);
-  cx.strokeStyle = stroke; cx.lineWidth = lineWidth; cx.stroke(p);
+  cx.fillStyle = fill; cx.fill(p); cx.strokeStyle = stroke; cx.lineWidth = lineWidth; cx.stroke(p);
 }
 
-export function drawRowHover(cx: Ctx2D, top: number, width: number, rowHeight: number, color: string, alpha = 0.07): void {
-  cx.globalAlpha = alpha; cx.fillStyle = color;
-  cx.fillRect(0, r1(top), width, rowHeight);
-  cx.globalAlpha = 1;
+export function drawRowHover(cx: Ctx2D, top: number, width: number, rowHeight: number, color: string, alpha = 0.07) {
+  cx.globalAlpha = alpha; cx.fillStyle = color; cx.fillRect(0, r1(top), width, rowHeight); cx.globalAlpha = 1;
 }
 
 export interface TimelineBodyOpts {
-  width: number; height: number; header: number; rowHeight: number;
-  first: number; last: number; rowTop: (i: number) => number;
-  ticks: readonly number[]; toPx: (v: number) => number;
+  width: number; height: number; header: number; rowHeight: number; first: number; last: number;
+  rowTop: (i: number) => number; ticks: readonly number[]; toPx: (v: number) => number;
   minX: number; maxX: number; dividerX?: number; selected?: number;
 }
 
-/** Shared zebra striping, optional selected-row shade, and vertical tick grid for split-pane timelines. */
-export function drawTimelineBodyChrome(cx: Ctx2D, path: PathFactory, theme: ChartTheme, o: TimelineBodyOpts): void {
+export function drawTimelineBodyChrome(cx: Ctx2D, path: PathFactory, theme: ChartTheme, o: TimelineBodyOpts) {
   const zebra = new RectBatch();
   for (let i = o.first; i <= o.last; i++) if (i % 2) zebra.add(theme.grid, 0, o.rowTop(i), o.width, o.rowHeight);
   zebra.fill(cx, path, 0.5);
-  if (o.selected !== undefined && o.selected >= o.first && o.selected <= o.last) {
-    drawRowHover(cx, o.rowTop(o.selected), o.width, o.rowHeight, theme.selection, 0.14);
-  }
+  if (o.selected !== undefined && o.selected >= o.first && o.selected <= o.last) drawRowHover(cx, o.rowTop(o.selected), o.width, o.rowHeight, theme.selection, 0.14);
   let grid = "";
-  for (const v of o.ticks) {
-    const x = crisp(o.toPx(v));
-    if (x >= o.minX - 0.5 && x <= o.maxX + 0.5) grid += `M${x} ${o.header}V${o.height}`;
-  }
+  for (const v of o.ticks) { const x = crisp(o.toPx(v)); if (x >= o.minX - 0.5 && x <= o.maxX + 0.5) grid += `M${x} ${o.header}V${o.height}`; }
   if (o.dividerX !== undefined) grid += `M${crisp(o.dividerX)} 0V${o.height}`;
   if (grid) { cx.strokeStyle = theme.grid; cx.lineWidth = 1; cx.stroke(path(grid)); }
 }
 
-/** Draws centered timeline header tick labels, skipping overlaps. */
 export function drawTimelineTicks(
   cx: Ctx2D, ticks: readonly number[], toPx: (v: number) => number, format: (v: number) => string,
   y: number, minX: number, maxX: number, font: string, minGap = 6,
-): void {
+) {
   cx.textAlign = "center"; cx.textBaseline = "middle";
   let lastRight = minX - 4;
   for (const v of ticks) {
     const label = format(v), w = measureCached(cx, font, label);
     const x = Math.max(minX + w / 2, Math.min(maxX - w / 2, toPx(v)));
     if (x - w / 2 < lastRight + minGap) continue;
-    cx.fillText(label, r1(x), r1(y));
-    lastRight = x + w / 2;
+    cx.fillText(label, r1(x), r1(y)); lastRight = x + w / 2;
   }
 }
 
 export interface TooltipLine { text: string; color?: string; muted?: boolean }
 
-/** Tooltip box near `(x, y)`, kept inside `width × height`. */
 export function drawTooltip(cx: Ctx2D, theme: ChartTheme, lines: TooltipLine[], x: number, y: number, width: number, height: number) {
-  if (!lines.length) return;
+  if (!lines.length || width <= 0 || height <= 0) return;
   const font = fontOf(theme), fs = theme.fontSize, lh = Math.round(fs * 1.45), pad = 8, sw = 10;
   cx.font = font;
   let w = 0;
   for (const l of lines) w = Math.max(w, measureCached(cx, font, l.text) + (l.color ? sw + 6 : 0));
-  w = Math.min(w + pad * 2, Math.max(120, width - 8));
+  w = Math.min(w + pad * 2, Math.max(0, width - 8));
   const h = lines.length * lh + pad * 2 - (lh - fs) + 2;
-  const left = Math.max(4, x + 14 + w > width - 4 ? x - 14 - w : x + 14);
+  const minL = width >= w + 8 ? 4 : 0, maxL = Math.max(minL, width - w - minL);
+  const left = Math.max(minL, Math.min(x + 14 + w > width - minL ? x - 14 - w : x + 14, maxL));
   const top = Math.max(4, Math.min(y + 14 + h > height - 4 ? y - 14 - h : y + 14, height - h - 4));
   cx.globalAlpha = 0.94; cx.fillStyle = theme.text;
   roundRectPath(cx, r1(left), r1(top), r1(w), r1(h), 6); cx.fill();
   cx.globalAlpha = 1; cx.textAlign = "left"; cx.textBaseline = "top";
-  let ty = top + pad;
-  for (const l of lines) {
-    let tx = left + pad;
+  for (let i = 0, ty = top + pad; i < lines.length; i++, ty += lh) {
+    const l = lines[i]; let tx = left + pad;
     if (l.color) { cx.fillStyle = l.color; cx.fillRect(r1(tx), r1(ty + fs / 2 - 2), sw, 4); tx += sw + 6; }
     cx.globalAlpha = l.muted ? 0.7 : 1; cx.fillStyle = theme.surface;
     cx.fillText(fitText(cx, font, l.text, left + w - pad - tx), r1(tx), r1(ty));
-    cx.globalAlpha = 1; ty += lh;
+    cx.globalAlpha = 1;
   }
 }
 
-/** Stable FNV-1a string hash for deterministic name-based coloring. */
 export function hashString(s: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);

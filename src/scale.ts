@@ -1,39 +1,38 @@
 /** Axis ticks and value formatting: calendar time ticks, 1-2-5 value ticks, and observability units. */
 
-const SECOND = 1000, MINUTE = 60_000, HOUR = 3_600_000, DAY = 86_400_000;
-const MONTH = 30 * DAY, YEAR = 365 * DAY;
+const SECOND = 1000, MINUTE = 60_000, HOUR = 3_600_000, DAY = 86_400_000, MONTH = 30 * DAY, YEAR = 365 * DAY;
 const TIME_STEPS = [
-  1, 2, 5, 10, 20, 50, 100, 200, 500,
-  SECOND, 2 * SECOND, 5 * SECOND, 10 * SECOND, 15 * SECOND, 30 * SECOND,
+  1, 2, 5, 10, 20, 50, 100, 200, 500, SECOND, 2 * SECOND, 5 * SECOND, 10 * SECOND, 15 * SECOND, 30 * SECOND,
   MINUTE, 2 * MINUTE, 5 * MINUTE, 10 * MINUTE, 15 * MINUTE, 30 * MINUTE,
   HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY, 14 * DAY,
 ];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const SI = ["", "k", "M", "G", "T", "P", "E"];
-const SI_SMALL = ["", "m", "µ", "n", "p"];
-const DURATION_UNITS: readonly [number, string][] = [
-  [DAY, "d"], [HOUR, "h"], [MINUTE, "min"], [SECOND, "s"], [1, "ms"], [1e-3, "µs"], [1e-6, "ns"],
-];
+const SI = ["", "k", "M", "G", "T", "P", "E"], SI_SMALL = ["", "m", "µ", "n", "p"];
+const DURATION_UNITS: readonly [number, string][] = [[DAY, "d"], [HOUR, "h"], [MINUTE, "min"], [SECOND, "s"], [1, "ms"], [1e-3, "µs"], [1e-6, "ns"]];
 const SCALED_UNITS: Record<string, readonly [number, readonly string[], string, string]> = {
   bytes: [1024, ["B", "KiB", "MiB", "GiB", "TiB", "PiB"], "", " "],
   decbytes: [1000, ["B", "kB", "MB", "GB", "TB", "PB"], "", " "],
   bits: [1000, ["b", "kb", "Mb", "Gb", "Tb", "Pb"], "", " "],
-  reqps: [1000, SI, " req/s", ""],
-  ops: [1000, SI, " ops/s", ""],
+  reqps: [1000, SI, " req/s", ""], ops: [1000, SI, " ops/s", ""],
 };
 
 export type TimeZone = "local" | "utc";
 export interface Tick { value: number; label: string }
-export type Unit =
-  | "none" | "short" | "percent" | "percentunit" | "bytes" | "decbytes" | "bits"
-  | "ms" | "s" | "ns" | "reqps" | "ops" | ((v: number) => string);
+export type Unit = "none" | "short" | "percent" | "percentunit" | "bytes" | "decbytes" | "bits" | "ms" | "s" | "ns" | "reqps" | "ops" | ((v: number) => string);
 
 const pad2 = (n: number) => (n < 10 ? "0" + n : String(n));
 const pad3 = (n: number) => (n < 10 ? "00" + n : n < 100 ? "0" + n : String(n));
-const makeTime = (tz: TimeZone, y: number, mo: number, d: number, h = 0) =>
-  tz === "utc" ? Date.UTC(y, mo, d, h) : new Date(y, mo, d, h).getTime();
 
-/** Formats a timestamp at the granularity of `step`. */
+function makeTime(tz: TimeZone, y: number, mo: number, d: number, h = 0): number {
+  if (y >= 0 && y < 100) {
+    const dt = new Date(0);
+    if (tz === "utc") { dt.setUTCFullYear(y, mo, d); dt.setUTCHours(h, 0, 0, 0); }
+    else { dt.setFullYear(y, mo, d); dt.setHours(h, 0, 0, 0); }
+    return dt.getTime();
+  }
+  return tz === "utc" ? Date.UTC(y, mo, d, h) : new Date(y, mo, d, h).getTime();
+}
+
 export function formatTime(t: number, step: number, tz: TimeZone = "local"): string {
   if (!isFinite(t)) return "–";
   const dt = new Date(t), u = tz === "utc";
@@ -51,7 +50,6 @@ export function formatTime(t: number, step: number, tz: TimeZone = "local"): str
   return step < YEAR && mo !== 0 ? MONTHS[mo] : String(y);
 }
 
-/** Full timestamp readout for cursors and tooltips. */
 export function formatTimeFull(t: number, span: number, tz: TimeZone = "local"): string {
   if (!isFinite(t)) return "–";
   const dt = new Date(t), u = tz === "utc";
@@ -66,30 +64,28 @@ function step125(raw: number, allow25: boolean): number {
   return (f <= 1 ? 1 : f <= 2 ? 2 : allow25 && f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
 }
 
-/** Time ticks over `[t0, t1]` at least `minGap` points apart along `width` points. */
 export function timeTicks(t0: number, t1: number, width: number, minGap = 80, tz: TimeZone = "local"): { step: number; ticks: Tick[] } {
   const span = t1 - t0;
-  if (!(span > 0) || !(width > 0) || !isFinite(t0) || !isFinite(t1)) return { step: 0, ticks: [] };
-  const want = (span * minGap) / width, ticks: Tick[] = [];
+  if (!(span > 0) || !isFinite(span) || !(width > 0) || !isFinite(t0) || !isFinite(t1)) return { step: 0, ticks: [] };
+  const gap = minGap > 0 && isFinite(minGap) ? minGap : 80, want = (span * gap) / width, ticks: Tick[] = [];
   if (want > TIME_STEPS[TIME_STEPS.length - 1]) {
     const dt = new Date(t0), u = tz === "utc";
     const y0 = u ? dt.getUTCFullYear() : dt.getFullYear(), mo0 = u ? dt.getUTCMonth() : dt.getMonth();
     const years = want > YEAR ? Math.max(1, step125(want / YEAR, false)) : 0;
     const stepMo = years ? years * 12 : want > 6 * MONTH ? 12 : want > 3 * MONTH ? 6 : want > MONTH ? 3 : 1;
     const step = years ? years * YEAR : stepMo * MONTH;
-    let mo = years ? Math.floor(y0 / years) * stepMo : y0 * 12 + Math.floor(mo0 / stepMo) * stepMo;
+    let mo = years ? Math.floor(y0 / years) * stepMo : y0 * 12 + Math.floor(mo0 / stepMo) * stepMo, prev = -Infinity;
     for (let g = 0; g < 500; g++, mo += stepMo) {
       const t = makeTime(tz, Math.floor(mo / 12), ((mo % 12) + 12) % 12, 1);
-      if (t > t1) break;
-      if (t >= t0) ticks.push({ value: t, label: formatTime(t, step, tz) });
+      if (t > t1 || t <= prev) break;
+      if (t >= t0) { ticks.push({ value: t, label: formatTime(t, step, tz) }); prev = t; }
     }
     return { step, ticks };
   }
   const step = timeStep(want);
   const advance = (t: number): number => {
     if (tz === "local" && step >= HOUR) {
-      const dt = new Date(t);
-      const next = step >= DAY
+      const dt = new Date(t), next = step >= DAY
         ? makeTime(tz, dt.getFullYear(), dt.getMonth(), dt.getDate() + step / DAY)
         : makeTime(tz, dt.getFullYear(), dt.getMonth(), dt.getDate(), dt.getHours() + step / HOUR);
       if (next > t) return next;
@@ -103,46 +99,39 @@ export function timeTicks(t0: number, t1: number, width: number, minGap = 80, tz
   } else {
     const dt = new Date(t0), h = step < DAY ? Math.floor(dt.getHours() / (step / HOUR)) * (step / HOUR) : 0;
     start = makeTime(tz, dt.getFullYear(), dt.getMonth(), dt.getDate(), h);
-    for (let g = 0; start < t0 && g < 100; g++) start = advance(start);
+    for (let g = 0; start < t0 && g < 100; g++) { const next = advance(start); if (next <= start) break; start = next; }
   }
-  for (let t = start, g = 0; t <= t1 && g < 1000; g++, t = advance(t)) ticks.push({ value: t, label: formatTime(t, step, tz) });
+  for (let t = start, prev = -Infinity, g = 0; t <= t1 && t > prev && g < 1000; g++, prev = t, t = advance(t)) {
+    ticks.push({ value: t, label: formatTime(t, step, tz) });
+  }
   return { step, ticks };
 }
 
-/** Smallest calendar-friendly time step at least `raw` ms. */
 export function timeStep(raw: number): number {
   if (!(raw > 0)) return TIME_STEPS[0];
   for (const s of TIME_STEPS) if (s >= raw) return s;
   return Math.ceil(raw / DAY) * DAY;
 }
 
-/** A 1-2-2.5-5 step near `raw`. */
 export const niceStep = (raw: number) => step125(raw, true);
 
-/** Value ticks over `[v0, v1]` about `minGap` points apart along `height` points. */
 export function valueTicks(v0: number, v1: number, height: number, minGap = 32): number[] {
   const span = v1 - v0;
-  if (!(span > 0) || !(height > 0)) return [];
+  if (!(span > 0) || !isFinite(span) || !(height > 0)) return [];
   const step = niceStep((span * minGap) / height), eps = step * 1e-9, out: number[] = [];
-  let prev = -Infinity;
-  for (let k = Math.ceil(v0 / step - 1e-9), g = 0; g < 200; k++, g++) {
+  for (let k = Math.ceil(v0 / step - 1e-9), prev = -Infinity, g = 0; g < 200; k++, g++) {
     const v = Math.abs(k * step) < eps ? 0 : k * step;
     if (v > v1 + eps || v <= prev) break;
-    out.push(v);
-    prev = v;
+    out.push(v); prev = v;
   }
   return out;
 }
 
-/** Pads `[lo, hi]` to round tick ends, respecting `softMin` / `softMax` and opening flat ranges. */
 export function niceRange(lo: number, hi: number, height: number, softMin?: number, softMax?: number): [number, number] {
-  if (!(lo <= hi)) {
-    lo = softMin ?? (softMax !== undefined ? Math.min(0, softMax - 1) : 0);
-    hi = softMax ?? Math.max(1, lo + 1);
-  }
+  if (!(lo <= hi)) { lo = softMin ?? (softMax !== undefined ? Math.min(0, softMax - 1) : 0); hi = softMax ?? Math.max(1, lo + 1); }
   if (softMin !== undefined && softMin < lo) lo = softMin;
   if (softMax !== undefined && softMax > hi) hi = softMax;
-  if (lo > hi) { const t = lo; lo = hi; hi = t; }
+  if (lo > hi) [lo, hi] = [hi, lo];
   if (hi === lo) {
     const pad = lo === 0 ? 1 : Math.abs(lo) * 0.1;
     lo -= pad; hi += pad;
@@ -162,7 +151,8 @@ function decimalsFor(step: number): number {
   return Math.max(0, Math.min(6, -exp + (Math.abs(step / Math.pow(10, exp) - 2.5) < 1e-6 ? 1 : 0)));
 }
 
-function trimZeros(s: string): string {
+function fixed(v: number, d: number): string {
+  const s = v.toFixed(d);
   if (s.indexOf(".") < 0) return s;
   let end = s.length;
   while (end > 0 && s.charCodeAt(end - 1) === 48) end--;
@@ -170,15 +160,14 @@ function trimZeros(s: string): string {
   return end === s.length ? s : s.slice(0, end);
 }
 
-const fixed = (v: number, d: number) => trimZeros(v.toFixed(d));
 const autoDecimals = (a: number, st?: number) => (st !== undefined && st > 0 ? decimalsFor(st) : a >= 100 ? 0 : a >= 10 ? 1 : 2);
 
 function scaled(v: number, base: number, names: readonly string[], suffix: string, step?: number, space = ""): string {
   const a = Math.abs(v);
   let r = step !== undefined && step > 0 ? Math.max(step, a) : a, i = 0;
   while (r >= base && i < names.length - 1) { r /= base; i++; }
-  const scale = Math.pow(base, i);
-  return fixed(v / scale, autoDecimals(a / scale, step !== undefined ? step / scale : undefined)) + space + names[i] + suffix;
+  const sc = Math.pow(base, i);
+  return fixed(v / sc, autoDecimals(a / sc, step !== undefined ? step / sc : undefined)) + space + names[i] + suffix;
 }
 
 function duration(v: number, unit: "ns" | "ms" | "s", step?: number): string {
@@ -195,7 +184,6 @@ function duration(v: number, unit: "ns" | "ms" | "s", step?: number): string {
   return String(v);
 }
 
-/** Formats `v` in `unit`. `step` keeps ticks of one axis consistently formatted. */
 export function formatValue(v: number, unit: Unit = "short", step?: number): string {
   if (v !== v) return "–";
   if (typeof unit === "function") return unit(v);

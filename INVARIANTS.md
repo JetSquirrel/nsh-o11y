@@ -374,12 +374,47 @@ Every entry below has an executable reproduction test verified to trigger on HEA
 
 ---
 
-## 4. Reproducing All Results
+## 4. Resolution Status (Wave 1–3 Fixes)
+
+All TypeScript invariant violations discovered in this audit — except `CE-TS-3a/3b` (intentionally kept aligned with Rust `native/src/lod.rs` for byte-for-byte parity) — have been **FIXED** and converted into permanent passing regression tests in `example/invariant-counterexamples.test.ts`:
+
+| ID | Status | Resolution Summary |
+|---|---|---|
+| **CE-R1 – CE-R7** | Open (Parity-Deferred) | Tracked in `native/src/invariant_tests.rs`; preserved as-is to keep byte-for-byte Rust/TS trace parity and FFI contract stability. |
+| **CE-TS-1** | **FIXED** | `TimeSeries.extent()` guards out-of-bounds/non-finite `s` & `NaN` bounds, and floors/clamps fractional `i0`/`i1`. |
+| **CE-TS-2** | **FIXED** | `TimeSeries` & `NativeTimeSeries` guard `NaN`/non-finite `capacity` and `series` with safe defaults. |
+| **CE-TS-3a / 3b** | Open (Parity-Deferred) | Kept aligned with Rust `lod.rs` (`CE-R1`/`CE-R2`) for exact TS/Rust `trace()` parity. |
+| **CE-TS-3c** | **FIXED** | `TimeSeries.trace()` guards `NaN` column index `c0` on huge finite spans (`x1 - x0 = Inf`), matching Rust `(NaN).max(0.) == 0`. |
+| **CE-TS-4** | **FIXED** | `setData()` truncation routes through `copySlice`, normalizing `null`/`undefined` timestamps to `NaN`. |
+| **CE-TS-5** | **FIXED** | `niceRange()` prevents inverted ranges on empty data with `softMin`/`softMax` and guarantees IEEE-754 containment (`nlo <= lo && hi <= nhi`). |
+| **CE-TS-6** | **FIXED** | `valueTicks()` guards non-finite spans and breaks when `v <= prev` past `2^53`. |
+| **CE-TS-7** | **FIXED** | `timeTicks()` guards `minGap <= 0`, stops on non-advancing timestamps (`t <= prev`), and handles years `0..99` via `setUTCFullYear`/`setFullYear`. |
+| **CE-TS-8** | **FIXED** | `ChartEngine` rejects non-finite `x0`/`x1`, ignores non-finite `yMin`/`yMax`/`softMin`/`softMax`, clamps narrow-viewport `plot`, and guards `zoomAt` overflow. |
+| **CE-TS-9** | **FIXED** | `drawTooltip()` clamps tooltip width to `width - 8` and clamps `left` symmetrically within `[4, width - w - 4]`. |
+| **CE-TS-10** | **FIXED** | `HeatmapStore.quantileFractionOf()` returns `NaN` for `q = NaN` and clamps `q` to `[0, 1]`. |
+| **CE-TS-11** | **FIXED** | `HeatmapStore` uses `log`/`exp` avoiding `max/min` overflow, guards `buckets: NaN`, clamps `maxColumns >= 1`, skips all-`NaN` adds, and `HeatmapEngine.valueTicks` falls back to `[min, max]`. |
+| **CE-TS-12** | **FIXED** | `LogStore.histogram()` includes `time === t1` entries on exact bucket edges (both filtered & unfiltered) and caps buckets at `MAX_BUCKETS`. |
+| **CE-TS-13** | **FIXED** | `LogStore.query()` uses explicit string key interpolation instead of `JSON.stringify`, preventing `Infinity`/`NaN`/`null` cache collisions. |
+| **CE-TS-14** | **FIXED** | `LogStore.levelCounts()` guards `a < b` so `from > to` returns zeros instead of negative counts. |
+| **CE-TS-15** | **FIXED** | `LogStore` filters non-finite timestamps to preserve sorted order and clamps `maxEntries >= 1`. |
+| **CE-TS-16** | **FIXED** | `LogVolumeEngine.update()` normalizes inverted `x0 > x1` ranges before bucketing. |
+| **CE-TS-17** | **FIXED** | `TraceModel` detects exact cycle members before cutting, deduplicates `spans` by `spanId`, and clamps negative durations / non-finite timestamps. |
+| **CE-TS-18** | **FIXED** | `TraceModel.criticalPath()` picks the trace-ending root; `WaterfallEngine` guards `setView(NaN)` and clamps `timeline` within narrow viewports. |
+| **CE-TS-19** | **FIXED** | `ComparisonEngine.kind()` treats non-finite deltas as `"same"` and keeps `span` finite & positive. |
+| **CE-TS-20** | **FIXED** | `serviceGraph()` adds fallback entry nodes for intra-service cycles (eliminating dangling edges) and keeps `seconds` finite on `NaN` timestamps. |
+| **CE-TS-21** | **FIXED** | `ServiceMapEngine.layout()` caps box width `w` to `floor(across / cols)` so adjacent columns never overlap. |
+| **CE-TS-22** | **FIXED** | `profileFromStacks` skips non-finite values, `profileFromTree` guards overflow `self = 0`, and `profileFromFoldedAsync` clamps `linesPerSlice >= 1`. |
+| **CE-TS-23** | **FIXED** | `diffColor()` clamps out-of-range/NaN ratios, `FlameEngine.layout()` tracks `maxDepth` over `above` frames, and `moveCursor("child")` scans all children for `value > 0`. |
+| **CE-TS-24** | **FIXED** | `ChartSync.reset()` honors `zoom: false`, `_setCursor` deduplicates `NaN` via `Object.is`, `_setRange` validates finite `x0 < x1`, and `ChartController.toImage()` rejects invalid `scale` with `RangeError`. |
+
+---
+
+## 5. Reproducing All Results
 
 ```sh
-# Rust proofs & counterexamples (17 tests: 7 existing + 3 proven checks + 7 counterexamples)
+# Rust proofs & counterexamples (17+ tests)
 cargo test
 
-# TypeScript proofs & counterexamples (34 tests: 10 proven checks + 24 counterexample suites)
+# TypeScript proofs & fixed invariant regression tests (34/34 passing)
 nsh test example/invariant-counterexamples.test.ts
 ```

@@ -1,23 +1,15 @@
 /** Side-by-side trace comparison: tree-matched spans, delta classification, engine and renderer. Pure TS. */
-import {
-  drawRowHover, drawTimelineBodyChrome, drawTimelineTicks, drawTooltip, fillBg, fitText,
-  r1, RectBatch, ScrollState, withClip, type TooltipLine,
-} from "./draw";
+import { drawRowHover, drawTimelineBodyChrome, drawTimelineTicks, drawTooltip, fillBg, fitText, r1, RectBatch, ScrollState, withClip, type TooltipLine } from "./draw";
 import { ERROR_COLOR } from "./palette";
 import { fontOf, measureCached, type Ctx2D, type PathFactory } from "./render";
 import { formatValue, valueTicks } from "./scale";
 import type { Span, TraceModel } from "./traces";
 import type { ChartTheme } from "./types";
 
-export interface ComparisonRow {
-  a?: Span; b?: Span; depth: number; name: string; service: string; delta: number; ratio: number;
-}
-
-export const SLOWER = ERROR_COLOR;
-export const FASTER = "#2a78d6";
+export interface ComparisonRow { a?: Span; b?: Span; depth: number; name: string; service: string; delta: number; ratio: number; }
+export const SLOWER = ERROR_COLOR, FASTER = "#2a78d6";
 const EMPTY: readonly Span[] = [];
 
-/** Matches spans of `a` (baseline) and `b` depth-first by (service, name) and sibling repeat order. */
 export function compareTraces(a: TraceModel, b: TraceModel): ComparisonRow[] {
   const out: ComparisonRow[] = [], stA: (Span | undefined)[] = [], stB: (Span | undefined)[] = [], stD: number[] = [];
   const pushPairs = (as: readonly Span[], bs: readonly Span[], depth: number) => {
@@ -31,15 +23,10 @@ export function compareTraces(a: TraceModel, b: TraceModel): ComparisonRow[] {
       return;
     }
     const pending = new Map<string, { list: number[]; next: number }>();
-    for (let i = 0; i < nb; i++) {
-      const k = `${bs[i].service}\u0000${bs[i].name}`;
-      let e = pending.get(k); if (!e) pending.set(k, (e = { list: [], next: 0 }));
-      e.list.push(i);
-    }
+    for (let i = 0; i < nb; i++) { const k = `${bs[i].service}\u0000${bs[i].name}`; let e = pending.get(k); if (!e) pending.set(k, (e = { list: [], next: 0 })); e.list.push(i); }
     const matched = new Uint8Array(nb), pa: (Span | undefined)[] = [], pb: (Span | undefined)[] = [];
     for (let i = 0; i < na; i++) {
-      const e = pending.get(`${as[i].service}\u0000${as[i].name}`);
-      let mb: Span | undefined;
+      const e = pending.get(`${as[i].service}\u0000${as[i].name}`); let mb: Span | undefined;
       if (e && e.next < e.list.length) { const bi = e.list[e.next++]; matched[bi] = 1; mb = bs[bi]; }
       pa.push(as[i]); pb.push(mb);
     }
@@ -59,12 +46,10 @@ export function compareTraces(a: TraceModel, b: TraceModel): ComparisonRow[] {
 
 export class ComparisonEngine {
   width = 0; height = 0; rowHeight = 30; header = 26; labelWidth = 300; span = 1; hover = -1; cursor = -1;
-  all: ComparisonRow[] = []; rows: ComparisonRow[] = [];
-  a: TraceModel | null = null; b: TraceModel | null = null;
+  all: ComparisonRow[] = []; rows: ComparisonRow[] = []; a: TraceModel | null = null; b: TraceModel | null = null;
   pointer = { x: 0, y: 0 }; threshold = { ms: 1, ratio: 0.1 }; ticks: number[] = [];
   measure: (t: string) => number = (t) => t.length * 6;
-  private changed = false;
-  private scroll = new ScrollState();
+  private changed = false; private scroll = new ScrollState();
 
   get scrollY() { return this.scroll.y; } set scrollY(v: number) { this.scroll.y = v; }
   get changedOnly() { return this.changed; }
@@ -75,17 +60,14 @@ export class ComparisonEngine {
   set(a: TraceModel, b: TraceModel) {
     this.a = a; this.b = b; this.all = compareTraces(a, b);
     this.span = Math.max(1e-6, Number.isFinite(a.duration) ? a.duration : 0, Number.isFinite(b.duration) ? b.duration : 0);
-    this.scroll.y = 0; this.hover = -1; this.cursor = -1;
-    this.filter();
+    this.scroll.y = 0; this.hover = this.cursor = -1; this.filter();
   }
 
   set changedOnly(on: boolean) {
     if (on === this.changed) return;
     this.changed = on; this.hover = -1;
     const at = this.rows[this.cursor];
-    this.filter();
-    this.cursor = at ? this.rows.indexOf(at) : -1;
-    this.clampScroll();
+    this.filter(); this.cursor = at ? this.rows.indexOf(at) : -1; this.clampScroll();
     if (this.cursor >= 0) this.reveal(this.cursor);
   }
 
@@ -109,8 +91,7 @@ export class ComparisonEngine {
   reveal(i: number) { this.scroll.reveal(i, this.rowHeight, this.rows.length * this.rowHeight, this.height - this.header); }
 
   moveCursor(to: "up" | "down" | "first" | "last" | "next" | "prev") {
-    const n = this.rows.length;
-    if (!n) return false;
+    const n = this.rows.length; if (!n) return false;
     let i = this.cursor;
     if (to === "next" || to === "prev") {
       const d = to === "next" ? 1 : -1;
@@ -121,8 +102,7 @@ export class ComparisonEngine {
     } else if (i < 0 || i >= n) i = to === "last" ? n - 1 : 0;
     else i = to === "up" ? Math.max(0, i - 1) : to === "down" ? Math.min(n - 1, i + 1) : to === "first" ? 0 : n - 1;
     if (i === this.cursor) return false;
-    this.cursor = i; this.reveal(i);
-    return true;
+    this.cursor = i; this.reveal(i); return true;
   }
 
   kind(r: ComparisonRow) {
@@ -132,10 +112,7 @@ export class ComparisonEngine {
     return r.delta > 0 ? "slower" : "faster";
   }
 
-  colorOf(r: ComparisonRow, muted: string, slower = SLOWER) {
-    const k = this.kind(r);
-    return k === "slower" || k === "new" ? slower : k === "faster" || k === "gone" ? FASTER : muted;
-  }
+  colorOf(r: ComparisonRow, muted: string, slower = SLOWER) { const k = this.kind(r); return k === "slower" || k === "new" ? slower : k === "faster" || k === "gone" ? FASTER : muted; }
 
   changeText(r: ComparisonRow) {
     if (!r.a) return `new · ${formatValue(r.b!.duration, "ms")}`;
@@ -144,29 +121,22 @@ export class ComparisonEngine {
   }
 
   rowLines(i: number, slower = SLOWER): TooltipLine[] {
-    const r = this.rows[i];
-    if (!r) return [];
-    const k = this.kind(r);
-    const lines: TooltipLine[] = [{ text: r.name }, { text: r.service, muted: true }, { text: this.changeText(r), color: k === "same" ? undefined : this.colorOf(r, "", slower) }];
+    const r = this.rows[i]; if (!r) return [];
+    const k = this.kind(r), lines: TooltipLine[] = [{ text: r.name }, { text: r.service, muted: true }, { text: this.changeText(r), color: k === "same" ? undefined : this.colorOf(r, "", slower) }];
     if (r.a && r.b && k !== "same" && isFinite(r.ratio)) lines.push({ text: `${r.delta > 0 ? "+" : "−"}${Math.abs(r.ratio * 100).toFixed(0)}%`, muted: true });
     if (r.b?.status === "error" && r.a?.status !== "error") lines.push({ text: "fails here, not in the baseline", color: slower });
     return lines;
   }
 
   biggest(n = 5): ComparisonRow[] {
-    return this.all
-      .filter((r) => { const k = this.kind(r); return k === "slower" || k === "new"; })
-      .sort((x, y) => (y.b?.duration ?? 0) - (y.a?.duration ?? 0) - ((x.b?.duration ?? 0) - (x.a?.duration ?? 0)))
-      .slice(0, n);
+    return this.all.filter((r) => { const k = this.kind(r); return k === "slower" || k === "new"; })
+      .sort((x, y) => (y.b?.duration ?? 0) - (y.a?.duration ?? 0) - ((x.b?.duration ?? 0) - (x.a?.duration ?? 0))).slice(0, n);
   }
 }
 
 export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartTheme, path: PathFactory) {
-  const font = fontOf(theme), rh = e.rowHeight, tl = e.timeline, slower = theme.error ?? SLOWER;
-  const bodyH = Math.max(0, e.height - e.header);
-  fillBg(cx, theme.background, e.width, e.height);
-  e.ticks = valueTicks(0, e.span, tl.width, 90);
-  cx.font = font;
+  const font = fontOf(theme), rh = e.rowHeight, tl = e.timeline, slower = theme.error ?? SLOWER, bodyH = Math.max(0, e.height - e.header);
+  fillBg(cx, theme.background, e.width, e.height); e.ticks = valueTicks(0, e.span, tl.width, 90); cx.font = font;
   const first = Math.max(0, Math.floor(e.scrollY / rh)), last = Math.min(e.rows.length - 1, Math.ceil((e.scrollY + bodyH) / rh));
 
   withClip(cx, 0, e.header, e.width, bodyH, () => {
@@ -180,8 +150,7 @@ export function renderComparison(cx: Ctx2D, e: ComparisonEngine, theme: ChartThe
       if (r.a) { const x = e.toPx(r.a.start - a0); bars.add(theme.muted, x, y + rh / 2 - bh - 1, Math.max(1, e.toPx(r.a.start - a0 + r.a.duration) - x), bh); }
       if (r.b) { const x = e.toPx(r.b.start - b0); bars.add(e.colorOf(r, theme.text, slower), x, y + rh / 2 + 1, Math.max(1, e.toPx(r.b.start - b0 + r.b.duration) - x), bh); }
     }
-    bars.fill(cx, path);
-    cx.textBaseline = "middle";
+    bars.fill(cx, path); cx.textBaseline = "middle";
     for (let i = first; i <= last; i++) {
       const r = e.rows[i], y = e.rowTop(i) + rh / 2, x = 8 + r.depth * 14, k = e.kind(r);
       cx.textAlign = "left"; cx.fillStyle = k === "gone" ? theme.muted : r.b?.status === "error" ? slower : theme.text;
