@@ -99,3 +99,6 @@ impl SeriesBuffer {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod bug_prop_tests;
