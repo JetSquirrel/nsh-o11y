@@ -1,214 +1,144 @@
-/**
- * A trace: its spans as a tree, flattened into waterfall rows (children under their parent, in start
- * order), with each span's self time and the services in it. Plain TypeScript, no NSH imports.
- */
+/** A trace: spans as a forest, flattened into waterfall rows with self time and critical path. Pure TS. */
 
-export interface SpanEvent {
-  /** Milliseconds, on the spans' clock. */
-  time: number;
-  /** "exception" (OpenTelemetry's name for one) and names with "error" or "fail" in them are drawn red. */
-  name: string;
-  attributes?: Record<string, string | number | boolean>;
-}
-
+export interface SpanEvent { time: number; name: string; attributes?: Record<string, string | number | boolean>; }
 export interface Span {
-  spanId: string;
-  /** Missing, or not in the trace: a root. */
-  parentId?: string;
-  name: string;
-  service: string;
-  /** Start, in milliseconds (epoch or relative: only differences are shown). */
-  start: number;
-  /** Milliseconds. */
-  duration: number;
-  status?: "ok" | "error" | "unset";
-  kind?: "server" | "client" | "internal" | "producer" | "consumer";
-  attributes?: Record<string, string | number | boolean>;
-  events?: SpanEvent[];
+  spanId: string; parentId?: string; name: string; service: string; start: number; duration: number;
+  status?: "ok" | "error" | "unset"; kind?: "server" | "client" | "internal" | "producer" | "consumer";
+  attributes?: Record<string, string | number | boolean>; events?: SpanEvent[];
 }
+export interface WaterfallRow { span: Span; depth: number; children: number; collapsed: boolean; self: number; }
 
-export interface WaterfallRow {
-  span: Span;
-  depth: number;
-  /** How many children it has. */
-  children: number;
-  collapsed: boolean;
-  /** Its duration less the time its children cover. */
-  self: number;
-}
+const EMPTY_SPANS: readonly Span[] = [];
+const byStart = (a: Span, b: Span) => a.start - b.start || b.duration - a.duration;
+const safeDur = (d: number) => (d > 0 && d < Infinity ? d : 0);
 
 export class TraceModel {
-  readonly spans: readonly Span[];
-  readonly start: number;
-  readonly end: number;
-  /** Services in the order their first span starts: the order colors are given in. */
-  readonly services: string[];
-  readonly roots: Span[];
-  /** Spans made roots to break a loop of parents, by id: the data was bad there. */
-  readonly cycles: string[] = [];
-  private readonly cycleRoots = new Set<string>();
-  private readonly kids = new Map<string, Span[]>();
-  private readonly byId = new Map<string, Span>();
-  private readonly selfTimes = new Map<string, number>();
-
-  constructor(spans: readonly Span[]) {
-    this.spans = spans;
-    for (const s of spans) this.byId.set(s.spanId, s);
-    const unique = [...this.byId.values()];
-    const roots: Span[] = [];
-    for (const s of unique) {
-      const p = s.parentId !== undefined && s.parentId !== s.spanId ? this.byId.get(s.parentId) : undefined;
-      if (!p) roots.push(s);
-      else {
-        let list = this.kids.get(p.spanId);
-        if (!list) this.kids.set(p.spanId, (list = []));
-        list.push(s);
-      }
-    }
-    // Spans whose parents loop (A's parent is B, B's is A: bad data, or clocks merged badly) are reached from
-    // no root. Each cycle is broken at its earliest span, which becomes a root: shown, and never walked forever.
-    const reached = new Set<string>();
-    const mark = (from: Span) => {
-      const stack = [from];
-      while (stack.length) {
-        const s = stack.pop()!;
-        if (reached.has(s.spanId)) continue;
-        reached.add(s.spanId);
-        for (const c of this.kids.get(s.spanId) ?? []) stack.push(c);
-      }
-    };
-    for (const r of roots) mark(r);
-    if (reached.size < unique.length) {
-      for (const s of unique.slice().sort((a, b) => a.start - b.start)) {
-        if (reached.has(s.spanId)) continue;
-        const siblings = s.parentId !== undefined ? this.kids.get(s.parentId) : undefined;
-        if (siblings) {
-          const idx = siblings.indexOf(s);
-          if (idx >= 0) siblings.splice(idx, 1);
-        }
-        this.cycles.push(s.spanId);
-        this.cycleRoots.add(s.spanId);
-        roots.push(s);
-        mark(s);
-      }
-    }
-    const byStart = (a: Span, b: Span) => a.start - b.start || b.duration - a.duration;
-    roots.sort(byStart);
-    for (const list of this.kids.values()) list.sort(byStart);
-    this.roots = roots;
-    let start = Infinity;
-    let end = -Infinity;
-    for (const s of unique) {
-      if (s.start < start) start = s.start;
-      if (s.start + s.duration > end) end = s.start + s.duration;
-    }
-    this.start = unique.length ? start : 0;
-    this.end = unique.length ? end : 0;
-    const order = unique.slice().sort(byStart);
-    const seen = new Set<string>();
-    this.services = [];
-    for (const s of order) if (!seen.has(s.service)) {
-      seen.add(s.service);
-      this.services.push(s.service);
-    }
-  }
-
-  get duration() {
-    return this.end - this.start;
-  }
-
-  span(id: string) {
-    return this.byId.get(id);
-  }
-
-  children(s: Span): readonly Span[] {
-    return this.kids.get(s.spanId) ?? [];
-  }
-
-  parent(s: Span) {
-    // A span made a root to break a loop has no parent: walking up from anywhere ends.
-    if (s.parentId === undefined || s.parentId === s.spanId || this.cycleRoots.has(s.spanId)) return undefined;
-    return this.byId.get(s.parentId);
-  }
-
-  /** How deep the span is: 0 for a root. */
-  depth(s: Span) {
-    let d = 0;
-    for (let p = this.parent(s); p && d < 10_000; p = this.parent(p)) d++;
-    return d;
-  }
-
-  /** Duration less the union of its children's intervals (clipped to it). */
-  self(s: Span): number {
-    let v = this.selfTimes.get(s.spanId);
-    if (v !== undefined) return v;
-    const end = s.start + s.duration;
-    let covered = 0;
-    let at = s.start;
-    for (const c of this.children(s)) {
-      const a = Math.max(at, c.start);
-      const b = Math.min(end, c.start + c.duration);
-      if (b > a) {
-        covered += b - a;
-        at = b;
-      }
-    }
-    v = Math.max(0, s.duration - covered);
-    this.selfTimes.set(s.spanId, v);
-    return v;
-  }
-
-  /** The rows of the waterfall, depth-first, skipping what is under a collapsed span. */
-  rows(collapsed: ReadonlySet<string> = new Set()): readonly WaterfallRow[] {
-    // Nothing folded (the waterfall at first, and its overview always): made once.
-    if (collapsed.size === 0 && this.allRows) return this.allRows;
-    const out = this.walk(collapsed);
-    if (collapsed.size === 0) this.allRows = out;
-    return out;
-  }
-
+  readonly spans: readonly Span[]; readonly start: number; readonly end: number;
+  readonly services: string[]; readonly roots: Span[]; readonly cycles: string[] = [];
+  private readonly cycleRoots = new Set<string>(); private readonly byIdx = new Map<string, number>();
+  private readonly kids: (Span[] | undefined)[]; private readonly selfTimes = new Map<number, number>();
   private allRows: readonly WaterfallRow[] | null = null;
 
-  private walk(collapsed: ReadonlySet<string>): WaterfallRow[] {
-    const out: WaterfallRow[] = [];
-    const stack: { s: Span; d: number }[] = [];
-    for (let i = this.roots.length - 1; i >= 0; i--) stack.push({ s: this.roots[i], d: 0 });
-    while (stack.length) {
-      const { s, d } = stack.pop()!;
-      const kids = this.children(s);
-      const c = collapsed.has(s.spanId);
-      out.push({ span: s, depth: d, children: kids.length, collapsed: c, self: this.self(s) });
-      if (!c) for (let i = kids.length - 1; i >= 0; i--) stack.push({ s: kids[i], d: d + 1 });
+  constructor(spans: readonly Span[]) {
+    const byIdx = this.byIdx, rawMap = new Map<string, Span>();
+    for (const s of spans) rawMap.set(s.spanId, s);
+    const unique: readonly Span[] = rawMap.size === spans.length ? spans : [...rawMap.values()], n = unique.length;
+    this.spans = unique;
+    for (let i = 0; i < n; i++) byIdx.set(unique[i].spanId, i);
+    const kids: (Span[] | undefined)[] = new Array(n), roots: Span[] = [], rootIdx: number[] = [];
+    let maybeCycle = false;
+    for (let i = 0; i < n; i++) {
+      const s = unique[i], pid = s.parentId, pIdx = pid !== undefined && pid !== s.spanId ? byIdx.get(pid) : undefined;
+      if (pIdx === undefined) { roots.push(s); rootIdx.push(i); }
+      else { if (pIdx >= i) maybeCycle = true; (kids[pIdx] ??= []).push(s); }
     }
+    if (maybeCycle) {
+      const reached = new Uint8Array(n), st: number[] = []; let reachedCount = 0;
+      const mark = (startI: number) => {
+        st.push(startI);
+        while (st.length) {
+          const u = st.pop()!; if (reached[u]) continue;
+          reached[u] = 1; reachedCount++;
+          const list = kids[u]; if (list) for (let j = 0; j < list.length; j++) st.push(byIdx.get(list[j].spanId)!);
+        }
+      };
+      for (const r of rootIdx) mark(r);
+      if (reachedCount < n) {
+        const seen = new Int32Array(n);
+        for (let i = 0, tag = 0; i < n; i++) {
+          if (reached[i]) continue;
+          tag++;
+          let cur: number | undefined = i;
+          while (cur !== undefined && seen[cur] !== tag) { seen[cur] = tag; const pid: string | undefined = unique[cur].parentId; cur = pid !== undefined ? byIdx.get(pid) : undefined; }
+          if (cur === undefined) continue;
+          let cut = cur;
+          for (let p = byIdx.get(unique[cur].parentId!); p !== undefined && p !== cur; p = byIdx.get(unique[p].parentId!)) {
+            const ps = unique[p], cs = unique[cut];
+            if (ps.start < cs.start || (ps.start === cs.start && ps.duration > cs.duration) || (Number.isFinite(ps.start) && !Number.isFinite(cs.start))) cut = p;
+          }
+          const cs = unique[cut], pIdx = cs.parentId !== undefined ? byIdx.get(cs.parentId) : undefined, sibs = pIdx !== undefined ? kids[pIdx] : undefined;
+          if (sibs) { const k = sibs.indexOf(cs); if (k >= 0) sibs.splice(k, 1); }
+          this.cycles.push(cs.spanId); this.cycleRoots.add(cs.spanId); roots.push(cs); mark(cut);
+        }
+      }
+    }
+    if (roots.length > 1) roots.sort(byStart);
+    for (let i = 0; i < n; i++) { const l = kids[i]; if (l && l.length > 1) l.sort(byStart); }
+    this.kids = kids; this.roots = roots;
+    let start = Infinity, end = -Infinity;
+    const svcFirst = new Map<string, [number, number]>();
+    for (const s of unique) {
+      const st = s.start;
+      if (Number.isFinite(st)) { if (st < start) start = st; const e = st + safeDur(s.duration); if (e > end) end = e; }
+      const eff = Number.isFinite(st) ? st : Infinity, prev = svcFirst.get(s.service);
+      if (!prev) svcFirst.set(s.service, [eff, s.duration]);
+      else if (eff < prev[0] || (eff === prev[0] && s.duration > prev[1])) { prev[0] = eff; prev[1] = s.duration; }
+    }
+    this.start = Number.isFinite(start) ? start : 0;
+    this.end = Number.isFinite(end) ? Math.max(this.start, end) : this.start;
+    this.services = [...svcFirst.entries()].sort((a, b) => a[1][0] - b[1][0] || b[1][1] - a[1][1]).map((e) => e[0]);
+  }
+
+  get duration() { return this.end - this.start; }
+  span(id: string) { const i = this.byIdx.get(id); return i !== undefined ? this.spans[i] : undefined; }
+  children(s: Span): readonly Span[] { const i = this.byIdx.get(s.spanId); return (i !== undefined ? this.kids[i] : undefined) ?? EMPTY_SPANS; }
+  parent(s: Span): Span | undefined {
+    const pid = s.parentId;
+    if (pid === undefined || pid === s.spanId || this.cycleRoots.has(s.spanId)) return undefined;
+    const i = this.byIdx.get(pid); return i !== undefined ? this.spans[i] : undefined;
+  }
+  depth(s: Span) { let d = 0; for (let p = this.parent(s); p && d < 10_000; p = this.parent(p)) d++; return d; }
+
+  private selfAt(idx: number, s: Span, list: readonly Span[] | undefined): number {
+    const dur = safeDur(s.duration);
+    if (!list?.length) return dur;
+    const cached = this.selfTimes.get(idx); if (cached !== undefined) return cached;
+    const end = s.start + dur; let covered = 0, at = s.start;
+    for (const c of list) {
+      const ce = c.start + safeDur(c.duration), a = at > c.start ? at : c.start, b = end < ce ? end : ce;
+      if (b > a) { covered += b - a; at = b; }
+    }
+    const v = dur > covered ? dur - covered : 0;
+    this.selfTimes.set(idx, v); return v;
+  }
+
+  self(s: Span) { const i = this.byIdx.get(s.spanId); return i !== undefined ? this.selfAt(i, s, this.kids[i]) : safeDur(s.duration); }
+
+  rows(collapsed: ReadonlySet<string> = new Set()): readonly WaterfallRow[] {
+    const hasFold = collapsed.size > 0;
+    if (!hasFold && this.allRows) return this.allRows;
+    const out: WaterfallRow[] = hasFold ? [] : new Array(this.spans.length), stS: Span[] = [], stD: number[] = [];
+    for (let i = this.roots.length - 1; i >= 0; i--) { stS.push(this.roots[i]); stD.push(0); }
+    for (let oi = 0; stS.length; ) {
+      const s = stS.pop()!, d = stD.pop()!, idx = this.byIdx.get(s.spanId)!, list = this.kids[idx], c = hasFold && collapsed.has(s.spanId);
+      const row: WaterfallRow = { span: s, depth: d, children: list ? list.length : 0, collapsed: c, self: list?.length ? this.selfAt(idx, s, list) : safeDur(s.duration) };
+      if (hasFold) out.push(row); else out[oi++] = row;
+      if (!c && list) for (let i = list.length - 1; i >= 0; i--) { stS.push(list[i]); stD.push(d + 1); }
+    }
+    if (!hasFold) this.allRows = out;
     return out;
   }
 
-  /**
-   * The critical path: from the root, the child that ends last, and from it the same, back to front — the
-   * spans the trace's duration waits on.
-   */
   criticalPath(): Set<string> {
     const out = new Set<string>();
-    const root = this.roots.slice().sort((a, b) => b.duration - a.duration)[0];
+    let root: Span | undefined, bestEnd = -Infinity, bestDur = -Infinity;
+    for (const r of this.roots) {
+      const d = safeDur(r.duration), e = r.start + d;
+      if (e > bestEnd || (e === bestEnd && d > bestDur) || !root) { root = r; bestEnd = e; bestDur = d; }
+    }
     if (!root) return out;
-    const stack: { s: Span; until: number }[] = [{ s: root, until: root.start + root.duration }];
-    while (stack.length) {
-      const { s, until } = stack.pop()!;
-      out.add(s.spanId);
-      let limit = Math.min(until, s.start + s.duration);
-      const kids = this.children(s)
-        .slice()
-        .sort((a, b) => Math.min(limit, b.start + b.duration) - Math.min(limit, a.start + a.duration) || b.start - a.start);
-      const chosen: { s: Span; until: number }[] = [];
-      for (const c of kids) {
-        const end = Math.min(limit, c.start + c.duration);
-        if (end > s.start && c.start < limit && end > c.start) {
-          chosen.push({ s: c, until: limit });
-          limit = Math.min(limit, c.start);
-          if (limit <= s.start) break;
-        }
+    const stS: Span[] = [root], stU: number[] = [root.start + safeDur(root.duration)];
+    while (stS.length) {
+      const s = stS.pop()!, until = stU.pop()!; out.add(s.spanId);
+      const raw = this.kids[this.byIdx.get(s.spanId)!]; if (!raw?.length) continue;
+      let limit = Math.min(until, s.start + safeDur(s.duration));
+      const list = raw.length > 1 ? raw.slice().sort((a, b) => Math.min(limit, b.start + safeDur(b.duration)) - Math.min(limit, a.start + safeDur(a.duration)) || b.start - a.start) : raw;
+      const chS: Span[] = [], chU: number[] = [];
+      for (const c of list) {
+        const end = Math.min(limit, c.start + safeDur(c.duration));
+        if (end > s.start && c.start < limit && end > c.start) { chS.push(c); chU.push(limit); limit = Math.min(limit, c.start); if (limit <= s.start) break; }
       }
-      for (let i = chosen.length - 1; i >= 0; i--) stack.push(chosen[i]);
+      for (let i = chS.length - 1; i >= 0; i--) { stS.push(chS[i]); stU.push(chU[i]); }
     }
     return out;
   }
