@@ -184,19 +184,19 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
       minX: tl.left, maxX: tl.left + tl.width, dividerX: e.labelWidth, selected: e.selected >= 0 ? e.selected : undefined,
     });
     if (!m) return;
-    const bars = new RectBatch(), errors = new RectBatch(), dots = new RectBatch(), bh = Math.max(4, Math.round(rh * 0.5));
-    let crit = "", toggles = "", marks = "", errMarks = "";
+    const bars = new RectBatch(), faded = new RectBatch(), errors = new RectBatch(), dots = new RectBatch(), bh = Math.max(4, Math.round(rh * 0.5));
+    const cp = e.options.criticalPath && e.critical.size > 0;
+    let toggles = "", marks = "", errMarks = "";
     for (let i = first; i <= last; i++) {
       const row = e.rows[i], s = row.span, y = e.rowTop(i), cy = y + rh / 2;
       const a = e.toPx(s.start - m.start), b = e.toPx(s.start - m.start + s.duration);
       const l = Math.max(tl.left, a), rr = Math.min(tl.left + tl.width, Math.max(b, a + 1)), by = y + (rh - bh) / 2;
       if (rr > l) {
-        const w = Math.max(1, rr - l);
+        const w = Math.max(1, rr - l), batch = cp && !e.critical.has(s.spanId) ? faded : bars;
         if (s.status === "error") {
           errors.add(errColor, l, by, w, bh);
-          if (w > 2 * ERROR_EDGE && bh > 2 * ERROR_EDGE) bars.add(e.colorOf(row), l + ERROR_EDGE, by + ERROR_EDGE, w - 2 * ERROR_EDGE, bh - 2 * ERROR_EDGE);
-        } else bars.add(e.colorOf(row), l, by, w, bh);
-        if (e.options.criticalPath && e.critical.has(s.spanId)) crit += `M${r1(l)} ${r1(by + bh + 2)}H${r1(rr)}`;
+          if (w > 2 * ERROR_EDGE && bh > 2 * ERROR_EDGE) batch.add(e.colorOf(row), l + ERROR_EDGE, by + ERROR_EDGE, w - 2 * ERROR_EDGE, bh - 2 * ERROR_EDGE);
+        } else batch.add(e.colorOf(row), l, by, w, bh);
       }
       if (s.events) for (const ev of s.events) {
         const x = e.toPx(ev.time - m.start);
@@ -210,7 +210,7 @@ export function renderWaterfall(cx: Ctx2D, e: WaterfallEngine, theme: ChartTheme
       }
     }
     errors.fill(cx, path); bars.fill(cx, path);
-    if (crit) { cx.strokeStyle = theme.text; cx.lineWidth = 1.5; cx.globalAlpha = 0.6; cx.stroke(path(crit)); cx.globalAlpha = 1; }
+    cx.globalAlpha = 0.4; faded.fill(cx, path); cx.globalAlpha = 1;
     if (toggles) { cx.fillStyle = theme.muted; cx.fill(path(toggles)); }
     drawDiamonds(cx, path, marks, theme.surface, theme.text);
     drawDiamonds(cx, path, errMarks, theme.surface, errColor);

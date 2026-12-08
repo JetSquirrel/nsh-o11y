@@ -187,7 +187,7 @@ const spans: Span[] = [
 ```
 
 Each span gets a row: its name indented under its parent, and a bar colored by service. Error spans have
-a red edge inside their bar, the critical path is underlined, and span events are diamonds on the bars (red for exceptions;
+a red edge inside their bar, bars off the critical path are faded, and span events are diamonds on the bars (red for exceptions;
 the tooltip lists them). A controlled `selected` scrolls its row into view. Press a row to select it, or its triangle to fold its
 children. Drag across the timeline to zoom, Ctrl/⌘ + scroll to zoom, scroll through the rows, Shift + scroll to
 pan, double-click to zoom out. Above the time axis, an overview shows every span of the trace (folded or not)
