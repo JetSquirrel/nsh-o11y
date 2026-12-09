@@ -177,7 +177,7 @@
   </aside>
 
   <main>
-    <div class="eyebrow">nsh-o11y · NSH 0.8.1+ (0.8 series)</div>
+    <div class="eyebrow">nsh-o11y · NSH 0.9+ (0.9 series)</div>
     <h1>Documentation</h1>
     <p class="lede">Observability charts for <a href="https://nsh.dev">Native Shell</a>: metrics, logs, traces and profiles, written in TSX and drawn on NSH's native <code>&lt;Canvas&gt;</code>, with an optional Rust backend for very large series. They run on every NSH platform: iOS, Android, desktop and the web.</p>
 
@@ -195,9 +195,9 @@
     <!-- ───────────────────────── Start ───────────────────────── -->
     <section id="install">
       <h2>Install</h2>
-      <p>nsh-o11y is an NSH module (nshm). For NSH 0.8.1 and later 0.8 releases, install it from crates.io by running this in the app's directory.</p>
+      <p>nsh-o11y is an NSH module (nshm). For NSH 0.9 and later 0.9 releases, install it from crates.io by running this in the app's directory.</p>
 <pre data-lang="sh">nsh add nsh-o11y</pre>
-      <p>The CLI records the dependency in the app's <code>nsh.json</code> and <code>nsh.lock</code>. For NSH 0.7, install <code>nsh add nsh-o11y@0.1.0</code>. To work from a clone of the <a href="https://github.com/JetSquirrel/nsh-o11y">repository</a> next to your app, use <code>nsh add --path ../nsh-o11y</code>.</p>
+      <p>The CLI records the dependency in the app's <code>nsh.json</code> and <code>nsh.lock</code>. For NSH 0.8, install <code>nsh add nsh-o11y@0.2.1</code>; for NSH 0.7, <code>nsh add nsh-o11y@0.1.0</code>. To work from a clone of the <a href="https://github.com/JetSquirrel/nsh-o11y">repository</a> next to your app, use <code>nsh add --path ../nsh-o11y</code>.</p>
       <div class="note"><p>The crate carries Rust (the optional <a href="#rust">backend</a>), so the app builds with the Rust toolchain from then on. If you don't register the backend, the charts run on TypeScript alone and that Rust code isn't called.</p></div>
     </section>
 
