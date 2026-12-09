@@ -349,7 +349,7 @@
         <div class="card">
           <svg class="ic" viewBox="0 0 44 44" aria-hidden="true"><g><rect x="5" y="16" width="4" height="8" fill="var(--c3)"/><rect x="11" y="13" width="4" height="11" fill="var(--c3)"/><rect x="17" y="9" width="4" height="15" fill="var(--c4)"/><rect x="17" y="18" width="4" height="6" fill="var(--c8)"/><rect x="23" y="14" width="4" height="10" fill="var(--c3)"/><rect x="29" y="15" width="4" height="9" fill="var(--c3)"/><rect x="35" y="12" width="4" height="12" fill="var(--c1)"/></g><g stroke="var(--edge)" stroke-width="2" stroke-linecap="round"><path d="M5 30h34M5 35h26M5 40h30"/></g><path d="M5 30h3M5 35h3M5 40h3" stroke="var(--c8)" stroke-width="2"/></svg>
           <h3>LogView</h3>
-          <p>Level toggles with counts, search, a stacked volume histogram to drag a time range on, and a virtualized list. Live frames don't rescan: 13 ms at 50,000 lines in NSH's interpreter.</p>
+          <p>Level toggles with counts, search, a stacked volume histogram to drag a time range on, and a virtualized list. Live frames don't rescan: 11 ms at 50,000 lines in NSH's interpreter.</p>
         </div>
         <div class="card">
           <svg class="ic" viewBox="0 0 44 44" aria-hidden="true"><g fill="var(--c1)"><rect x="5" y="7" width="34" height="5" rx="1.5"/></g><rect x="9" y="15" width="20" height="5" rx="1.5" fill="var(--c2)"/><rect x="13" y="23" width="8" height="5" rx="1.5" fill="var(--c3)"/><rect x="22" y="23" width="9" height="5" rx="1.5" fill="none" stroke="var(--c8)" stroke-width="1.5"/><rect x="25" y="31" width="12" height="5" rx="1.5" fill="var(--c7)"/><path d="M27 25.5l2 -2 2 2 -2 2z" fill="var(--surface)" stroke="var(--c8)" stroke-width="1"/></svg>
@@ -466,18 +466,18 @@
         </div>
         <div class="card wide">
           <h3 style="margin-top:0">Inside NSH: TypeScript or Rust</h3>
-          <p>NSH runs TSX on QuickJS, an interpreter, everywhere but the web. The Rust store does the per-sample work natively and brings an NSH app to browser speed or better. Measured with <code>nsh test perf</code>.</p>
+          <p>NSH runs TSX on QuickJS, an interpreter, everywhere but the web. The Rust store does the per-sample work natively and brings an NSH app to browser speed or better. Measured with <code>nsh test perf</code> on NSH 0.9.</p>
           <div class="table-scroll">
             <table>
               <thead><tr><th>Samples</th><th class="num">TypeScript, full view</th><th class="num">Rust, full view</th><th class="num">Rust, zooming</th><th class="num">Rust, load</th></tr></thead>
               <tbody>
-                <tr><td>100,000</td><td class="num">14.2 ms</td><td class="num">1.8 ms</td><td class="num">0.84 ms</td><td class="num">6.6 ms</td></tr>
-                <tr><td>1,000,000</td><td class="num">20.2 ms</td><td class="num">2.6 ms</td><td class="num">1.0 ms</td><td class="num">79 ms</td></tr>
-                <tr><td>10,000,000</td><td class="num">out of memory²</td><td class="num">4.4 ms</td><td class="num">3.2 ms</td><td class="num">1277 ms</td></tr>
+                <tr><td>100,000</td><td class="num">9.5 ms</td><td class="num">0.63 ms</td><td class="num">0.39 ms</td><td class="num">2.8 ms</td></tr>
+                <tr><td>1,000,000</td><td class="num">11.6 ms</td><td class="num">0.67 ms</td><td class="num">0.55 ms</td><td class="num">34 ms</td></tr>
+                <tr><td>10,000,000</td><td class="num">out of memory²</td><td class="num">0.77 ms</td><td class="num">0.73 ms</td><td class="num">432 ms</td></tr>
               </tbody>
             </table>
           </div>
-          <p class="note">² NSH caps the JS heap at 256 MB, so the TypeScript store holds about 2 million samples. Live (1M kept): 2.1 ms TypeScript, 0.94 ms Rust. 24-panel dashboard: 491 ms TypeScript, 46 ms Rust. Method and every figure: <a href="https://github.com/JetSquirrel/nsh-o11y/blob/main/bench/README.md">bench/README.md</a>.</p>
+          <p class="note">² NSH caps the JS heap at 256 MB, so the TypeScript store holds about 2 million samples. Live (1M kept): 0.70 ms TypeScript, 0.28 ms Rust. 24-panel dashboard: 185 ms TypeScript, 11.6 ms Rust. Method and every figure: <a href="https://github.com/JetSquirrel/nsh-o11y/blob/main/bench/README.md">bench/README.md</a>.</p>
         </div>
       </div>
     </div>

@@ -379,43 +379,43 @@ isn't in the JavaScript time. All of the full figures are in `bench/results/web.
 
 ### In NSH
 
-In NSH's own runtime (QuickJS, interpreted), with the TypeScript store and the Rust one (`nsh test perf`):
+In NSH's own runtime (QuickJS, interpreted), with the TypeScript store and the Rust one (`nsh test perf`, NSH 0.9):
 
 | Samples | Store | Load | Full-view frame | Zooming frame | Hover |
 |---|---|---|---|---|---|
-| 100,000 | TypeScript | 26 ms | 14.2 / 30.6 ms | 6.5 / 14.6 ms | 0.07 ms |
-| 100,000 | Rust | 6.6 ms | 1.8 / 3.1 ms | 0.84 / 1.7 ms | 0.30 ms |
-| 1,000,000 | TypeScript | 1324 ms | 20.2 / 51 ms | 9.6 / 12.4 ms | 0.07 ms |
-| 1,000,000 | Rust | 79 ms | 2.6 / 3.1 ms | 1.0 / 2.3 ms | 0.04 ms |
+| 100,000 | TypeScript | 16 ms | 9.5 / 12.9 ms | 4.5 / 8.8 ms | 0.05 ms |
+| 100,000 | Rust | 2.8 ms | 0.63 / 1.0 ms | 0.39 / 0.64 ms | 0.04 ms |
+| 1,000,000 | TypeScript | 168 ms | 11.6 / 15.2 ms | 7.0 / 10.5 ms | 0.05 ms |
+| 1,000,000 | Rust | 34 ms | 0.67 / 1.0 ms | 0.55 / 0.83 ms | 0.04 ms |
 | 10,000,000 | TypeScript | out of memory (256 MB JS heap) | | | |
-| 10,000,000 | Rust | 1277 ms | 4.4 / 7.4 ms | 3.2 / 4.6 ms | 0.48 ms |
+| 10,000,000 | Rust | 432 ms | 0.77 / 1.5 ms | 0.73 / 1.1 ms | 0.05 ms |
 
 | | TypeScript | Rust |
 |---|---|---|
-| Live (1M kept, 3000 in view) | 2.1 / 6.9 ms | 0.94 / 3.0 ms |
-| Dashboard (24 panels × 3 × 20k) | 491 / 560 ms | 46 / 78 ms |
+| Live (1M kept, 3000 in view) | 0.70 / 0.86 ms | 0.28 / 0.32 ms |
+| Dashboard (24 panels × 3 × 20k) | 185 / 191 ms | 11.6 / 12.2 ms |
 
-QuickJS interprets what V8 compiles, so the TypeScript store is about 7× slower here than in a browser;
-the Rust store brings an NSH app back to browser speed or better (4.4 ms for a full view of 10M samples),
+QuickJS interprets what V8 compiles, so the TypeScript store is several times slower here than in a browser;
+the Rust store brings an NSH app back to browser speed or better (0.77 ms for a full view of 10M samples),
 and past the 256 MB JS heap. The same test checks that the Rust and TypeScript tracers draw identical paths.
 
 ### Logs, traces, profiles and heatmaps in NSH
 
-In QuickJS (`nsh test perf/telemetry.test.ts`), mean / p95 per frame, or once where one figure is given:
+In QuickJS (`nsh test perf/telemetry.test.ts`, NSH 0.9), mean / p95 per frame, or once where one figure is given:
 
 | | Size | Time |
 |---|---|---|
-| Log view, live: 6 lines arrive, list + counts + histogram | 50,000 lines | 13 / 15 ms |
-| | 200,000 lines | 52 / 55 ms |
-| Log volume histogram frame | 200,000 lines | 4.3 / 4.8 ms |
-| Log text search: first (lower-cases every line) / then | 200,000 lines | 593 ms / 13 ms |
+| Log view, live: 6 lines arrive, list + counts + histogram | 50,000 lines | 11 / 31 ms |
+| | 200,000 lines | 36 / 42 ms |
+| Log volume histogram frame | 200,000 lines | 4.2 / 5.7 ms |
+| Log text search: first (lower-cases every line) / then | 200,000 lines | 451 ms / 47 ms |
 | Trace: model + rows | 10,000 spans | 110 ms |
-| Waterfall: scroll frame | 50,000 spans | 2.6 / 3.0 ms |
-| Flame graph frame (layout + draw) | 20,000 stacks | 21 / 23 ms |
-| `profileFromFolded` | 20,000 stacks | 1200 ms |
-| `profileFromFoldedAsync`, 25 slices of about 160 ms | 50,000 stacks | 3.9 s |
-| Heatmap frame, 48 buckets | 5 min of 1 s columns | 28 / 30 ms |
-| | 1 h of 1 s columns | 79 / 84 ms |
+| Waterfall: scroll frame | 50,000 spans | 1.5 / 2.3 ms |
+| Flame graph frame (layout + draw) | 20,000 stacks | 1.0 / 9.2 ms |
+| `profileFromFolded` | 20,000 stacks | 780 ms |
+| `profileFromFoldedAsync`, 25 slices of about 140 ms | 50,000 stacks | 3.5 s |
+| Heatmap frame, 48 buckets | 5 min of 1 s columns | 5.6 / 25 ms |
+| | 1 h of 1 s columns | 12 / 90 ms |
 
 Live log frames don't rescan the lines. Running per-level counts make level counts and histogram buckets two
 lookups each, kept query answers only look at new lines, and the list joins the new rows to the old ones
