@@ -1,5 +1,5 @@
 /** `<LogView>`: log explorer with level toggles, search, interactive volume histogram, and virtualized log list. */
-import { List, Text, View, cleanup, computed, effect, signal, untracked, type MouseEvent, type ViewStyle } from "nsh";
+import { List, Text, View, cleanup, computed, effect, signal, untracked, type MouseEvent, type ReadonlyListSource, type ViewStyle } from "nsh";
 import { LOG_LEVEL_COLORS, LOG_LEVELS, LogStore, type LogEntry, type LogLevel } from "./logs";
 import { LogVolumeEngine, renderLogVolume, renderLogVolumeOverlay } from "./logvolume";
 import { withAlpha } from "./palette";
@@ -13,6 +13,26 @@ export interface LogViewProps extends CommonChartProps<ViewStyle> {
   window?: number; timeZone?: TimeZone; levelColors?: Partial<Record<LogLevel, string>>;
   onSelect?: (entry: LogEntry | null) => void; onTraceClick?: (traceId: string, entry: LogEntry) => void;
   onRangeChange?: (range: [number, number] | null) => void;
+}
+
+/** A newest-first view of the row indices, without copying them. */
+interface NewestFirst extends ReadonlyListSource<number> { readonly src: readonly number[] }
+
+/**
+ * The rows newest first, as the list's own order: new lines are then items inserted at the start, which the list
+ * places above the rows in view instead of showing each row a newer line. The indices only grow at their end while
+ * the store's epoch holds (a new epoch makes a new array), so a view keeps reading what it was made with.
+ */
+function newestFirst(src: readonly number[]): NewestFirst {
+  const n = src.length;
+  return {
+    src, length: n,
+    at: (i) => src[n - 1 - i],
+    spliceFrom(previous) {
+      const p = previous as Partial<NewestFirst>;
+      return p.src === src && typeof p.length === "number" && p.length <= n ? [0, 0, n - p.length] : undefined;
+    },
+  };
 }
 
 export function LogView(props: LogViewProps) {
@@ -33,6 +53,7 @@ export function LogView(props: LogViewProps) {
   const select = (e: LogEntry) => { const next = selected() === e ? null : e; selected.set(next); props.onSelect?.(next); };
   const vol = new LogVolumeEngine(), doubleTap = createDoubleTap();
   const tz = () => props.timeZone ?? "local", newest = () => (props.order ?? "newest") === "newest", total = () => { version(); return store().length(); };
+  const rows = computed<readonly number[] | ReadonlyListSource<number>>(() => (newest() ? newestFirst(rowIds()) : rowIds()), { equals: () => false });
 
   const drag = useDragGesture({
     onMove(g, x) {
@@ -101,9 +122,9 @@ export function LogView(props: LogViewProps) {
         <Text class="text-xs text-muted-foreground" testID={tid(props.testID, "count")}>{`${rowIds().length.toLocaleString()} of ${total().toLocaleString()} lines`}</Text>
         {range() ? <View role="button" onPress={() => setRange(null)} testID={tid(props.testID, "clear-range")} class="rounded-md bg-secondary px-2 py-0.5 hover:bg-accent"><Text class="text-xs text-secondary-foreground">{`${formatTime(range()![0], 1000, tz())} – ${formatTime(range()![1], 1000, tz())}  ×`}</Text></View> : null}
       </View>
-      <List each={rowIds()} style={{ flex: 1 }} testID={tid(props.testID, "lines")} empty={<Text class="text-sm text-muted-foreground" style={{ padding: 12 }}>No lines match</Text>}>
+      <List each={rows()} style={{ flex: 1 }} testID={tid(props.testID, "lines")} empty={<Text class="text-sm text-muted-foreground" style={{ padding: 12 }}>No lines match</Text>}>
         {(raw, index) => {
-          const item = () => { const { st, idx } = queryState(), pos = newest() ? idx.length - 1 - index() : index(); return st.get(idx[Math.max(0, Math.min(idx.length - 1, pos))] ?? raw()); };
+          const item = () => queryState().st.get(raw());
           const open = () => selected() === item(), color = () => colors()[item().level] ?? theme().muted;
           return (
             <View
