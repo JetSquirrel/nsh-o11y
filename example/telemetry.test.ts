@@ -137,6 +137,34 @@ describe("logs", () => {
     expect(s.get(s.length() - 1).time).toBe(99);
   });
 
+  test("late batches merge as a stable sort would, and searches stay right through merges and drops", () => {
+    // Batches from several sources: mostly in order, some lines late, many at equal times. The store merges only
+    // the entries after a batch's earliest line and keeps the answers before it; a drop shifts them.
+    const r = rng(11);
+    let model: LogEntry[] = [];
+    const s = new LogStore({ maxEntries: 900 });
+    let t = 0;
+    for (let b = 0; b < 40; b++) {
+      const batch: LogEntry[] = [];
+      for (let i = 0; i < 40; i++) {
+        t += Math.floor(r() * 3);
+        batch.push({ time: r() < 0.15 ? Math.max(0, t - Math.floor(r() * 300)) : t, level: LOG_LEVELS[Math.floor(r() * 6)], message: `${b}:${i} ${r() < 0.3 ? "payment failed" : "cache hit"}`, service: r() < 0.5 ? "db" : "web" });
+      }
+      s.append(batch);
+      // The model: the batch added, a stable sort of all, then past 1.1 × maxEntries the oldest dropped.
+      model = model.concat(batch).sort((x, y) => x.time - y.time);
+      if (model.length > 990) model = model.slice(model.length - 900);
+      const kept = model;
+      expect(s.length()).toBe(kept.length);
+      for (let i = 0; i < kept.length; i++) expect(s.get(i) === kept[i]).toBe(true);
+      const fresh = LogStore.from(kept), [t0, t1] = s.extent()!, mid = (t0 + t1) / 2;
+      for (const f of [{}, { text: "payment" }, { text: "pay", levels: ["error", "warn"] as LogLevel[] }, { text: "db", from: mid }, { levels: ["info"] as LogLevel[], to: mid }]) {
+        expect(s.query(f)).toEqual(fresh.query(f));
+        expect(s.levelCounts(f)).toEqual(fresh.levelCounts(f));
+      }
+    }
+  });
+
   test("the generated logs link to traces", () => {
     const src = serviceLogs(3, [[60_000, 90_000]]);
     const lines = src.next(0, 120_000);
