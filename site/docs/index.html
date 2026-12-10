@@ -659,7 +659,7 @@ matchedValue(root, "parse")                     // samples in frames matching a 
 import { setNativeBackend } from "nsh-o11y";
 
 setNativeBackend(native);</pre>
-      <p>Frames on big series get about 8× faster than with the TypeScript store in NSH's interpreted JS, and the store gets past the 256 MB JS heap. In NSH, a full view of 10 million samples takes 4.4 ms with Rust; the TypeScript store runs out of memory at that size. Both stores draw identical paths, and the tests check that.</p>
+      <p>Frames on big series get about 15× faster than with the TypeScript store in NSH's interpreted JS, and the store gets past the 256 MB JS heap. In NSH 0.9, a full view of 10 million samples takes 0.77 ms with Rust; the TypeScript store runs out of memory at that size. Both stores draw identical paths, and the tests check that.</p>
       <div class="note"><p>As with any nshm, the crate builds with the app's dev profile. For an optimized build, copy the repo's <code>.cargo/config.toml</code> into your app.</p></div>
     </section>
 
