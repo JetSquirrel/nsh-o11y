@@ -62,18 +62,61 @@ export class LogStore extends Observable {
       const i = this.upper(list[0].time);
       this.entries.splice(i, 0, list[0]);
       if (this.search.length > i) this.search.splice(i, 0, undefined);
-      this.moved(); syncFrom = 0;
-    } else {
-      for (let i = 0; i < list.length; i++) this.entries.push(list[i]);
-      this.entries.sort((a, b) => a.time - b.time);
-      this.search = []; this.moved(); syncFrom = 0;
-    }
+      this.rewound(i); syncFrom = i;
+    } else { const p = this.mergeLate(list); this.rewound(p); syncFrom = p; }
     if (this.entries.length > this.maxEntries * 1.1 || (this.maxEntries < 100 && this.entries.length > this.maxEntries)) {
       const k = this.entries.length - this.maxEntries;
       this.entries.splice(0, k); if (this.search.length) this.search.splice(0, k);
-      this.moved(); syncFrom = 0;
+      this.dropped(k); syncFrom = 0;
     }
     this.syncColumns(syncFrom); this.notify(true);
+  }
+
+  /**
+   * Merges a batch that isn't in order into the entries, as a stable sort of both would (at equal times the entries
+   * kept come first, then the batch in its order), touching only the entries later than the batch's earliest line.
+   * Returns where the entries first changed.
+   */
+  private mergeLate(list: readonly LogEntry[]): number {
+    const batch = list.slice().sort((a, b) => a.time - b.time), p = this.upper(batch[0].time);
+    const { entries, search } = this, tail = entries.splice(p), tailSearch = search.length > p ? search.splice(p) : null;
+    let i = 0, j = 0;
+    while (i < tail.length || j < batch.length) {
+      if (j >= batch.length || (i < tail.length && tail[i].time <= batch[j].time)) {
+        // A line kept keeps its lowercase text: a search needn't lower it again.
+        if (tailSearch && tailSearch[i] !== undefined) search[entries.length] = tailSearch[i];
+        entries.push(tail[i++]);
+      } else entries.push(batch[j++]);
+    }
+    return p;
+  }
+
+  /** Entries from `p` on are new or moved; the answers kept stay for those before it. Indices moved: a new epoch. */
+  private rewound(p: number) {
+    const prev = this.epoch++, cut = (r: number[]) => r.slice(0, bsearch(r.length, (k) => r[k] >= p));
+    for (const [key, v] of this.textHits) {
+      if (v.epoch !== prev) { this.textHits.delete(key); continue; }
+      v.result = cut(v.result); v.scanned = Math.min(v.scanned, p); v.epoch = this.epoch;
+    }
+    for (const [key, v] of this.queries) {
+      // The rows of a search are cut from its text's matches again, which costs no scan.
+      if (v.epoch !== prev || !key.endsWith("\u0001")) { this.queries.delete(key); continue; }
+      v.result = cut(v.result); v.scanned = Math.min(v.scanned, p); v.epoch = this.epoch;
+    }
+  }
+
+  /** The `k` oldest entries were dropped: the answers kept move down by `k`. Indices moved: a new epoch. */
+  private dropped(k: number) {
+    const prev = this.epoch++;
+    const shift = (r: number[]) => { const s = bsearch(r.length, (j) => r[j] >= k), out = new Array<number>(r.length - s); for (let j = s; j < r.length; j++) out[j - s] = r[j] - k; return out; };
+    for (const [key, v] of this.textHits) {
+      if (v.epoch !== prev) { this.textHits.delete(key); continue; }
+      v.result = shift(v.result); v.scanned = Math.max(0, v.scanned - k); v.epoch = this.epoch;
+    }
+    for (const [key, v] of this.queries) {
+      if (v.epoch !== prev || !key.endsWith("\u0001")) { this.queries.delete(key); continue; }
+      v.result = shift(v.result); v.scanned = Math.max(0, v.scanned - k); v.epoch = this.epoch;
+    }
   }
 
   setEntries(entries: readonly LogEntry[]) {
