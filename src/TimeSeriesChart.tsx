@@ -24,7 +24,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   const engine = new ChartEngine(), theme = useTheme(props), inputMode = createInputMode(), doubleTap = createDoubleTap();
   const readout = signal<CursorInfo | null>(null, { equals: () => false }), hidden = signal(0);
   let lastRange = "", lastFollow = true, disposed = false, reportPending = false, readoutDirty = false;
-  let readoutSteps: [number, number] = [NaN, NaN];
+  let readoutSteps: [number, number] = [NaN, NaN], readoutStore: SeriesStore | null = null, readoutVersion = -1;
 
   const sched = useFrameScheduler(() => { if (readoutDirty) { readoutDirty = false; if (engine.cursorIndex < 0) readout.set(engine.infoAt(-1)); } });
   const refreshReadout = () => { readoutDirty = false; readout.set(engine.cursorInfo() ?? engine.infoAt(-1)); };
@@ -135,10 +135,17 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         onMouseMove={(e: MouseEvent) => { inputMode.onMouse(); if (!drag.active()) setCursor(engine.inPlot(e.position.x, e.position.y) ? e.position.x : null); }}
         onMouseLeave={() => { if (!drag.active()) setCursor(null); }}
         drawPlot={(c, size, t) => {
+          const cursorBefore = engine.cursorIndex;
           prepare(c, size.width, size.height, t);
           renderPlot(c, engine, t, PATH, pixelRatio());
           untracked(() => {
-            if (engine.yStep !== readoutSteps[0] || engine.y2Step !== readoutSteps[1]) { readoutSteps = [engine.yStep, engine.y2Step]; readout.set(engine.cursorInfo() ?? engine.infoAt(-1)); }
+            // The layout finds the sample under the cursor again: new data, a window that follows or a new size can
+            // put another one there. The readout follows it, and so does onCursor; new values under the same sample
+            // and a new axis step (the readout's precision) only need the readout.
+            const st = engine.store, version = st ? st.version : -1;
+            if (engine.cursorIndex !== cursorBefore) cursorChanged();
+            else if (engine.yStep !== readoutSteps[0] || engine.y2Step !== readoutSteps[1] || (engine.cursorIndex >= 0 && (st !== readoutStore || version !== readoutVersion))) readout.set(engine.cursorInfo() ?? engine.infoAt(-1));
+            readoutSteps = [engine.yStep, engine.y2Step]; readoutStore = st; readoutVersion = version;
             scheduleReport();
           });
         }}
