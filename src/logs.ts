@@ -32,6 +32,8 @@ export class LogStore extends Observable {
   private cum: Int32Array[] = [];
   private search: (string | undefined)[] = [];
   private queries = new Map<string, { epoch: number; scanned: number; result: number[] }>();
+  /** Per search text: every entry holding it, at any level and time, up to `scanned`. */
+  private textHits = new Map<string, { epoch: number; scanned: number; result: number[] }>();
   readonly maxEntries: number;
   epoch = 0;
 
@@ -83,7 +85,7 @@ export class LogStore extends Observable {
   }
 
   clear() { this.entries = []; this.search = []; this.moved(); this.notify(true); }
-  private moved() { this.epoch++; this.queries.clear(); }
+  private moved() { this.epoch++; this.queries.clear(); this.textHits.clear(); }
 
   private syncColumns(from: number) {
     const n = this.entries.length; if (!n) return;
@@ -118,64 +120,105 @@ export class LogStore extends Observable {
     return bits === 63 ? -1 : bits;
   }
 
+  /** Whether entry `i` holds `needle` (lowercase, trimmed, not empty) in its message, service or attributes. */
+  private matcher(needle: string): (i: number) => boolean {
+    const { entries, search } = this, hasNul = needle.indexOf("\u0000") >= 0, hasEq = needle.indexOf("=") >= 0, hitMap: Record<string, boolean> = Object.create(null);
+    let hitCount = 0;
+    const check = (s: string) => {
+      const v = hitMap[s]; if (v !== undefined) return v;
+      const ok = s.indexOf(needle) >= 0 || s.toLowerCase().indexOf(needle) >= 0;
+      if (hitCount < 2048) { hitMap[s] = ok; hitCount++; }
+      return ok;
+    };
+    return (i) => {
+      const e = entries[i];
+      if (hasNul) {
+        let s = e.message + (e.service ? "\u0000" + e.service : "");
+        if (e.attributes) for (const k in e.attributes) s += "\u0000" + k + "=" + String(e.attributes[k]);
+        return s.toLowerCase().indexOf(needle) >= 0;
+      }
+      if (e.service && check(e.service)) return true;
+      const ml = search[i];
+      if (ml !== undefined) { if (ml.indexOf(needle) >= 0) return true; }
+      else if (e.message.indexOf(needle) >= 0 || (search[i] = e.message.toLowerCase()).indexOf(needle) >= 0) return true;
+      if (e.attributes) {
+        for (const k in e.attributes) {
+          const v = e.attributes[k], vs = typeof v === "string" ? v : String(v);
+          if (hasEq ? (k + "=" + vs).toLowerCase().indexOf(needle) >= 0 : check(k) || check(vs)) return true;
+        }
+      }
+      return false;
+    };
+  }
+
+  /**
+   * Every entry holding `needle`, at any level and time, in order: one scan of the store per search text, which the
+   * rows, the level counts and the histogram all filter. A text that contains a cached one (typing "err" after "er")
+   * only tests that one's matches. Appends extend it; anything else (`moved()`) drops it.
+   */
+  private matches(needle: string): number[] {
+    const n = this.entries.length;
+    let hit = this.textHits.get(needle);
+    if (!hit || hit.epoch !== this.epoch) {
+      let base: { scanned: number; result: number[] } | undefined, baseLen = 0;
+      for (const [k, v] of this.textHits) if (v.epoch === this.epoch && k.length > baseLen && needle.indexOf(k) >= 0) { base = v; baseLen = k.length; }
+      const result: number[] = [];
+      if (base) { const test = this.matcher(needle); for (const i of base.result) if (test(i)) result.push(i); }
+      hit = { epoch: this.epoch, scanned: base ? base.scanned : 0, result };
+    }
+    if (hit.scanned < n) {
+      const test = this.matcher(needle), out = hit.result;
+      for (let i = hit.scanned; i < n; i++) if (test(i)) out.push(i);
+      hit.scanned = n;
+    }
+    this.textHits.delete(needle); this.textHits.set(needle, hit);
+    if (this.textHits.size > 6) this.textHits.delete(this.textHits.keys().next().value!);
+    return hit.result;
+  }
+
   query(f: LogFilter = {}): readonly number[] {
     const bits = LogStore.levelBits(f); if (bits === 0) return [];
     const [a, b] = this.bounds(f), needle = (f.text ?? "").trim().toLowerCase(), n = this.entries.length;
-    const key = `${bits}\u0001${f.from === undefined ? "u" : f.from}\u0001${f.to === undefined ? "u" : f.to}\u0001${needle}`;
-    const hit = this.queries.get(key);
-    let from = a, out: number[];
-    if (hit && hit.epoch === this.epoch) {
-      if (hit.scanned >= n) return hit.result;
-      from = Math.max(a, hit.scanned); out = hit.result;
-    } else if (bits < 0 && !needle && b > a) {
-      out = new Array<number>(b - a); for (let i = a; i < b; i++) out[i - a] = i; from = b;
-    } else out = [];
-    if (from < b) {
-      const { entries, levelIds: lids, search } = this;
-      if (!needle) {
-        for (let i = from; i < b; i++) if (bits < 0 || ((bits >> lids[i]) & 1)) out.push(i);
-      } else {
-        const hasNul = needle.indexOf("\u0000") >= 0, hasEq = needle.indexOf("=") >= 0, hitMap: Record<string, boolean> = Object.create(null);
-        let hitCount = 0;
-        const check = (s: string) => {
-          const v = hitMap[s]; if (v !== undefined) return v;
-          const ok = s.indexOf(needle) >= 0 || s.toLowerCase().indexOf(needle) >= 0;
-          if (hitCount < 2048) { hitMap[s] = ok; hitCount++; }
-          return ok;
-        };
-        for (let i = from; i < b; i++) {
-          if (bits >= 0 && !((bits >> lids[i]) & 1)) continue;
-          const e = entries[i];
-          if (hasNul) {
-            let s = e.message + (e.service ? "\u0000" + e.service : "");
-            if (e.attributes) for (const k in e.attributes) s += "\u0000" + k + "=" + String(e.attributes[k]);
-            if (s.toLowerCase().indexOf(needle) >= 0) out.push(i);
-            continue;
-          }
-          if (e.service && check(e.service)) { out.push(i); continue; }
-          let ml = search[i];
-          if (ml !== undefined) { if (ml.indexOf(needle) >= 0) { out.push(i); continue; } }
-          else if (e.message.indexOf(needle) >= 0 || (search[i] = e.message.toLowerCase()).indexOf(needle) >= 0) { out.push(i); continue; }
-          if (e.attributes) {
-            for (const k in e.attributes) {
-              const v = e.attributes[k], vs = typeof v === "string" ? v : String(v);
-              if (hasEq ? (k + "=" + vs).toLowerCase().indexOf(needle) >= 0 : check(k) || check(vs)) { out.push(i); break; }
-            }
-          }
-        }
-      }
+    if (needle) {
+      const m = this.matches(needle);
+      if (bits < 0 && f.from === undefined && f.to === undefined) return m;
+      return this.cached(`${bits}\u0001${f.from === undefined ? "u" : f.from}\u0001${f.to === undefined ? "u" : f.to}\u0001${needle}`, (hit) => {
+        // `scanned` counts the matches looked at: those before `b` (to) are done, the rest wait for their turn.
+        const out = hit ? hit.result : [], lids = this.levelIds;
+        let j = hit ? hit.scanned : bsearch(m.length, (k) => m[k] >= a);
+        for (; j < m.length; j++) { const i = m[j]; if (i >= b) break; if (bits < 0 || ((bits >> lids[i]) & 1)) out.push(i); }
+        return { scanned: j, result: out };
+      });
     }
-    this.queries.delete(key); this.queries.set(key, { epoch: this.epoch, scanned: n, result: out });
+    return this.cached(`${bits}\u0001${f.from === undefined ? "u" : f.from}\u0001${f.to === undefined ? "u" : f.to}\u0001`, (hit) => {
+      if (hit && hit.scanned >= n) return hit;
+      let from = a, out: number[];
+      if (hit) { from = Math.max(a, hit.scanned); out = hit.result; }
+      else if (bits < 0 && b > a) { out = new Array<number>(b - a); for (let i = a; i < b; i++) out[i - a] = i; from = b; }
+      else out = [];
+      const lids = this.levelIds;
+      for (let i = from; i < b; i++) if (bits < 0 || ((bits >> lids[i]) & 1)) out.push(i);
+      return { scanned: n, result: out };
+    });
+  }
+
+  /** The query cache: `run` extends the entry for `key` (null when there is none in this epoch); the last 4 stay. */
+  private cached(key: string, run: (hit: { scanned: number; result: number[] } | null) => { scanned: number; result: number[] }): number[] {
+    const old = this.queries.get(key), hit = old && old.epoch === this.epoch ? old : null;
+    const next = run(hit);
+    this.queries.delete(key); this.queries.set(key, { epoch: this.epoch, scanned: next.scanned, result: next.result });
     if (this.queries.size > 4) this.queries.delete(this.queries.keys().next().value!);
-    return out;
+    return next.result;
   }
 
   levelCounts(f: LogFilter = {}): Record<LogLevel, number> {
-    const c = [0, 0, 0, 0, 0, 0], needle = (f.text ?? "").trim();
+    const c = [0, 0, 0, 0, 0, 0], needle = (f.text ?? "").trim().toLowerCase(), [a, b] = this.bounds(f);
     if (!needle) {
-      const [a, b] = this.bounds(f);
       if (a < b && this.entries.length) for (let l = 0; l < 6; l++) c[l] = this.cum[l][b] - this.cum[l][a];
-    } else for (const i of this.query({ text: needle, from: f.from, to: f.to })) c[this.levelIds[i]]++;
+    } else {
+      const m = this.matches(needle), lids = this.levelIds;
+      for (let j = bsearch(m.length, (k) => m[k] >= a); j < m.length && m[j] < b; j++) c[lids[m[j]]]++;
+    }
     return { trace: c[0], debug: c[1], info: c[2], warn: c[3], error: c[4], fatal: c[5] };
   }
 
