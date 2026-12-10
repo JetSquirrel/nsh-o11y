@@ -160,14 +160,19 @@ function fixed(v: number, d: number): string {
   return end === s.length ? s : s.slice(0, end);
 }
 
+/** `a` (not negative) as `fixed(a, d)` rounds it. */
+const rounds = (a: number, d: number) => Number(a.toFixed(d));
+
 const autoDecimals = (a: number, st?: number) => (st !== undefined && st > 0 ? decimalsFor(st) : a >= 100 ? 0 : a >= 10 ? 1 : 2);
 
 function scaled(v: number, base: number, names: readonly string[], suffix: string, step?: number, space = ""): string {
   const a = Math.abs(v);
   let r = step !== undefined && step > 0 ? Math.max(step, a) : a, i = 0;
   while (r >= base && i < names.length - 1) { r /= base; i++; }
-  const sc = Math.pow(base, i);
-  return fixed(v / sc, autoDecimals(a / sc, step !== undefined ? step / sc : undefined)) + space + names[i] + suffix;
+  let sc = Math.pow(base, i), d = autoDecimals(a / sc, step !== undefined ? step / sc : undefined);
+  // The unit is picked before rounding: 999.96 would read "1000", 1023.7 bytes "1024 B". Take the next one.
+  if (i < names.length - 1 && rounds(a / sc, d) >= base) { i++; sc *= base; d = autoDecimals(a / sc, step !== undefined ? step / sc : undefined); }
+  return fixed(v / sc, d) + space + names[i] + suffix;
 }
 
 function duration(v: number, unit: "ns" | "ms" | "s", step?: number): string {
@@ -177,8 +182,13 @@ function duration(v: number, unit: "ns" | "ms" | "s", step?: number): string {
   for (let i = 0; i < DURATION_UNITS.length; i++) {
     const [size, name] = DURATION_UNITS[i];
     if (a >= size || i === DURATION_UNITS.length - 1) {
-      const sv = ms / size;
-      return fixed(sv, autoDecimals(Math.abs(sv), stepMs !== undefined ? stepMs / size : undefined)) + " " + name;
+      const d = autoDecimals(Math.abs(ms / size), stepMs !== undefined ? stepMs / size : undefined);
+      // 59 999.7 ms rounds to "60 s": read it in the larger unit, "1 min".
+      if (i > 0 && rounds(Math.abs(ms) / size, d) * size >= DURATION_UNITS[i - 1][0]) {
+        const [up, upName] = DURATION_UNITS[i - 1];
+        return fixed(ms / up, autoDecimals(Math.abs(ms / up), stepMs !== undefined ? stepMs / up : undefined)) + " " + upName;
+      }
+      return fixed(ms / size, d) + " " + name;
     }
   }
   return String(v);
@@ -201,6 +211,7 @@ export function formatValue(v: number, unit: Unit = "short", step?: number): str
     if (a >= 0.001 || (step !== undefined && step >= 0.001)) return fixed(v, step !== undefined ? decimalsFor(step) : 3);
     let i = 0, r = a;
     while (r < 1 && i < SI_SMALL.length - 1) { r *= 1000; i++; }
+    if (i > 1 && rounds(r, 2) >= 1000) i--;
     return fixed(v * Math.pow(1000, i), 2) + SI_SMALL[i];
   }
   return scaled(v, 1000, SI, "", step);

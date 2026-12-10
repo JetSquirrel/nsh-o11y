@@ -207,6 +207,22 @@ describe("scales", () => {
     expect(formatValue(0.004, "short")).toBe("0.004");
     expect(formatValue(3, (v) => `${v}x`)).toBe("3x");
   });
+
+  test("a value that rounds up to the next unit reads in that unit", () => {
+    expect(formatValue(999.96, "short")).toBe("1k");
+    expect(formatValue(-999.96, "short")).toBe("-1k");
+    expect(formatValue(999_960, "short")).toBe("1M");
+    expect(formatValue(1023.7, "bytes")).toBe("1 KiB");
+    expect(formatValue(999.6, "reqps")).toBe("1k req/s");
+    expect(formatValue(999.7, "ms")).toBe("1 s");
+    expect(formatValue(59_999.7, "ms")).toBe("1 min");
+    expect(formatValue(3_599_990, "ms")).toBe("1 h");
+    expect(formatValue(0.000999999, "short")).toBe("1m");
+    // Below the rounding edge, and with an axis step, nothing changes.
+    expect(formatValue(999.4, "short")).toBe("999");
+    expect(formatValue(999.5, "short", 0.5)).toBe("999.5");
+    expect(formatValue(0.00099999, "short")).toBe("999.99µ");
+  });
 });
 
 describe("rendering", () => {
