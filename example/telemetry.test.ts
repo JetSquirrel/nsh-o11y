@@ -108,6 +108,27 @@ describe("logs", () => {
     check();
   });
 
+  test("typing a search, key by key, while lines arrive: each answer is a fresh store's", () => {
+    // Each text is tested against the matches of the text before it ("pay" against "pa"'s), and the rows, the
+    // counts and the histogram filter the same matches: none of it may differ from asking a store once.
+    const all = randomLogs(4000, 4);
+    const s = new LogStore({ maxEntries: 3000 });
+    s.append(all.slice(0, 2000));
+    const levels: LogLevel[] = ["error", "warn", "info"];
+    let k = 2000;
+    for (const text of ["p", "pa", "pay", "paym", "payment", "payment f", "PAYMENT FAILED", "payment", "pay", "t", "ti", "timeout", "zz", "zzz"]) {
+      s.append(all.slice(k, k + 150)); k += 150;
+      const fresh = LogStore.from(Array.from({ length: s.length() }, (_, i) => s.get(i)));
+      const [t0, t1] = s.extent()!, mid = (t0 + t1) / 2;
+      for (const f of [{ text }, { text, levels }, { text, from: mid }, { text, levels, from: t0 + 1000, to: mid }]) {
+        expect(s.query(f)).toEqual(fresh.query(f));
+        expect(s.levelCounts(f)).toEqual(fresh.levelCounts(f));
+        const h = s.histogram(t0, t1, 5000, f), w = fresh.histogram(t0, t1, 5000, f);
+        for (const l of LOG_LEVELS) expect(Array.from(h.counts[l])).toEqual(Array.from(w.counts[l]));
+      }
+    }
+  });
+
   test("out-of-order appends land in order, and the oldest are dropped", () => {
     const s = new LogStore({ maxEntries: 50 });
     for (let i = 0; i < 100; i++) s.append({ time: (i * 37) % 100, level: "info", message: String(i) });
