@@ -63,8 +63,8 @@ export function LogView(props: LogViewProps) {
     onEnd() { const r = vol.endSelection(); if (r) setRange(r); sched.invalidateOverlay(); },
     onTap(_g, x, y) {
       if (doubleTap.tap(x, y)) { setRange(null); return; }
-      const k = vol.bucketAt(x), h = vol.hist;
-      if (k >= 0 && h) setRange([h.t0 + k * h.step, h.t0 + (k + 1) * h.step - 1e-6]);
+      const r = vol.bucketRange(vol.bucketAt(x));
+      if (r) setRange(r);
     },
     onCancel() { vol.selection = null; sched.invalidateOverlay(); },
   });

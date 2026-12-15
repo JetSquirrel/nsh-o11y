@@ -227,8 +227,9 @@ export class LogStore extends Observable {
       if (bits < 0 && f.from === undefined && f.to === undefined) return m;
       return this.cached(`${bits}\u0001${f.from === undefined ? "u" : f.from}\u0001${f.to === undefined ? "u" : f.to}\u0001${needle}`, (hit) => {
         // `scanned` counts the matches looked at: those before `b` (to) are done, the rest wait for their turn.
+        // Lines appended since can still be before `a` (from): skip them too, not only on the first run.
         const out = hit ? hit.result : [], lids = this.levelIds;
-        let j = hit ? hit.scanned : bsearch(m.length, (k) => m[k] >= a);
+        let j = Math.max(hit ? hit.scanned : 0, bsearch(m.length, (k) => m[k] >= a));
         for (; j < m.length; j++) { const i = m[j]; if (i >= b) break; if (bits < 0 || ((bits >> lids[i]) & 1)) out.push(i); }
         return { scanned: j, result: out };
       });

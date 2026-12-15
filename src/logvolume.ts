@@ -8,6 +8,9 @@ import type { ChartTheme } from "./types";
 const STACK: readonly LogLevel[] = ["fatal", "error", "warn", "info", "debug", "trace"];
 const STACK_TOP_DOWN: readonly LogLevel[] = [...STACK].reverse();
 
+/** The largest number below `v`. */
+const before = (v: number) => v - (Math.abs(v) * (Number.EPSILON / 2) * (1 + Number.EPSILON) + Number.MIN_VALUE);
+
 export class LogVolumeEngine {
   private view = new Viewport1D();
   width = 0; height = 0; yMax = 1; plot = { left: 0, top: 4, width: 0, height: 0 };
@@ -53,6 +56,17 @@ export class LogVolumeEngine {
     const h = this.hist; if (!h || x < this.plot.left || x > this.plot.left + this.plot.width) return -1;
     const k = Math.floor((this.fromPx(x) - h.t0) / h.step);
     return k >= 0 && k < h.buckets ? k : -1;
+  }
+
+  /**
+   * The times bucket `k` counts, both ends included, as `LogFilter` takes them. A line on the edge belongs to the next
+   * bucket, so the range ends at the last number before it: at epoch milliseconds a fixed epsilon rounds away. The
+   * histogram starts at `x0`, and its last bucket also counts a line right at `x1`.
+   */
+  bucketRange(k: number): [number, number] | null {
+    const h = this.hist; if (!h || k < 0 || k >= h.buckets) return null;
+    const to = before(h.t0 + (k + 1) * h.step);
+    return [Math.max(this.x0, h.t0 + k * h.step), k === h.buckets - 1 ? Math.max(this.x1, to) : to];
   }
 
   endSelection(): [number, number] | null { const s = this.selection; this.selection = null; return this.view.selectionRange(s, this.plot.left, this.plot.width); }
