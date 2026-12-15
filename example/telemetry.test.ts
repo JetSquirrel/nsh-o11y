@@ -129,6 +129,19 @@ describe("logs", () => {
     }
   });
 
+  test("a search from a time on leaves out matches appended before that time", () => {
+    const s = new LogStore();
+    const f = { text: "error", from: 500 };
+    s.append({ time: 100, level: "info", message: "error a" });
+    expect(s.query(f)).toEqual([]);
+    // Asked again, the search goes on from its last answer: the new match is before `from` all the same.
+    s.append({ time: 200, level: "info", message: "error b" });
+    expect(s.query(f)).toEqual([]);
+    s.append([{ time: 300, level: "info", message: "error c" }, { time: 600, level: "info", message: "error d" }]);
+    expect(s.query(f)).toEqual([3]);
+    expect(s.levelCounts(f).info).toBe(1);
+  });
+
   test("out-of-order appends land in order, and the oldest are dropped", () => {
     const s = new LogStore({ maxEntries: 50 });
     for (let i = 0; i < 100; i++) s.append({ time: (i * 37) % 100, level: "info", message: String(i) });
@@ -175,6 +188,26 @@ describe("logs", () => {
     // More errors during the incident.
     const errs = (a: number, b: number) => lines.filter((l) => l.level === "error" && l.time >= a && l.time < b).length;
     expect(errs(60_000, 90_000)).toBeGreaterThan(errs(0, 30_000));
+  });
+
+  test("a bucket's range lists the lines it counts, at epoch times and on the edges", () => {
+    // A line every 500 ms: many are right on a bucket's edge, one is at each end of the view.
+    const T = 1_700_000_000_000;
+    const s = LogStore.from(Array.from({ length: 241 }, (_, i) => ({ time: T + i * 500, level: "info" as const, message: "x" })));
+    const e = new LogVolumeEngine();
+    e.setSize(600, 100);
+    // All of it, then a window that starts inside a bucket.
+    for (const x0 of [T, T + 30_700]) {
+      e.update(s, {}, x0, T + 120_000);
+      const h = e.hist!;
+      expect(h.buckets).toBeGreaterThan(10);
+      for (let k = 0; k < h.buckets; k++) {
+        const [from, to] = e.bucketRange(k)!;
+        expect(s.query({ from, to }).length).toBe(h.counts.info[k]);
+      }
+    }
+    expect(e.bucketRange(-1)).toBe(null);
+    expect(e.bucketRange(e.hist!.buckets)).toBe(null);
   });
 
   test("the volume histogram lays out, finds buckets and draws", () => {
