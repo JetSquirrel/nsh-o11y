@@ -124,7 +124,9 @@ export function LogView(props: LogViewProps) {
       </View>
       <List each={rows()} style={{ flex: 1 }} testID={tid(props.testID, "lines")} empty={<Text class="text-sm text-muted-foreground" style={{ padding: 12 }}>No lines match</Text>}>
         {(raw, index) => {
-          const item = () => queryState().st.get(raw());
+          // When the store shrinks, this row's effects can run before the list removes it: it keeps its last line until then.
+          let last: LogEntry | undefined;
+          const item = () => (last = queryState().st.get(raw()) ?? last)!;
           const open = () => selected() === item(), color = () => colors()[item().level] ?? theme().muted;
           return (
             <View
