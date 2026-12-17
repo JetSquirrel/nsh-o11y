@@ -13,6 +13,7 @@ export class ChartController {
   private engine: ChartEngine | null = null;
   private wake: () => void = () => {};
   private theme: () => ChartTheme | null = () => null;
+  private applyProps: () => void = () => {};
   private readonly rangeSignal = signal<[number, number]>([0, 1], { equals: (a, b) => a[0] === b[0] && a[1] === b[1] });
   private readonly followSignal = signal(true);
   private readonly cursorSignal = signal<CursorInfo | null>(null);
@@ -21,15 +22,15 @@ export class ChartController {
   readonly following: Accessor<boolean> = () => this.followSignal();
   readonly cursor: Accessor<CursorInfo | null> = () => this.cursorSignal();
 
-  /** @internal */ _attach(engine: ChartEngine, wake: () => void, theme: () => ChartTheme | null) { this.engine = engine; this.wake = wake; this.theme = theme; }
-  /** @internal */ _detach(engine: ChartEngine) { if (this.engine !== engine) return; this.engine = null; this.wake = () => {}; this.theme = () => null; }
+  /** @internal */ _attach(engine: ChartEngine, wake: () => void, theme: () => ChartTheme | null, applyProps: () => void = () => {}) { this.engine = engine; this.wake = wake; this.theme = theme; this.applyProps = applyProps; }
+  /** @internal */ _detach(engine: ChartEngine) { if (this.engine !== engine) return; this.engine = null; this.wake = () => {}; this.theme = () => null; this.applyProps = () => {}; }
   /** @internal */ _report(state: { range?: [number, number]; follow?: boolean; cursor?: CursorInfo | null }) {
     if (state.range) this.rangeSignal.set(state.range);
     if (state.follow !== undefined) this.followSignal.set(state.follow);
     if (state.cursor !== undefined) this.cursorSignal.set(state.cursor);
   }
 
-  private act(fn: (e: ChartEngine) => void) { if (this.engine) { fn(this.engine); this.wake(); } }
+  private act(fn: (e: ChartEngine) => void) { if (this.engine) { this.applyProps(); fn(this.engine); this.wake(); } }
   setRange(x0: number, x1: number) { this.act((e) => e.setXRange(x0, x1, true)); }
   zoom(factor: number) { this.act((e) => e.zoomAt(factor, e.plot.left + e.plot.width / 2)); }
   reset() { this.act((e) => e.reset()); }
@@ -42,6 +43,7 @@ export class ChartController {
     const w = options.width ?? engine.width, h = options.height ?? engine.height, scale = options.scale ?? 2;
     if (!(w > 0) || !(h > 0) || !isFinite(w) || !isFinite(h)) throw new RangeError(`nsh-o11y: invalid image size (${w}×${h})`);
     if (!(scale > 0) || !isFinite(scale)) throw new RangeError(`nsh-o11y: invalid image scale (${scale})`);
+    this.applyProps();
     const canvas = new OffscreenCanvas(w, h), cx = canvas.getContext("2d") as unknown as Ctx2D | null;
     if (!cx) throw new Error("nsh-o11y: could not create 2D context for export");
     const { width: ow, height: oh, measure: oMeasure, cursorPx: oCursorPx, cursorTime: oCursorTime, cursorIndex: oCursorIndex } = engine;

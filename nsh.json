@@ -1,4 +1,4 @@
 {
-  "nsh": "^0.9.0",
+  "nsh": "^0.10.0",
   "exports": { "nsh-o11y": "src/index.ts" }
 }
