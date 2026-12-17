@@ -51,21 +51,23 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
   const cursorChanged = () => { const info = engine.cursorInfo(); readoutDirty = false; readout.set(info ?? engine.infoAt(-1)); props.controller?._report({ cursor: info }); props.onCursor?.(info); };
   const emitSyncCursor = () => { const st = engine.store; sync.setCursor(engine.cursorIndex >= 0 && st ? st.x(engine.cursorIndex) : null); };
   const store = computed<SeriesStore>(() => { const d = props.data; return isStore(d) ? d : untracked(() => TimeSeries.from(d.x, d.ys)); });
-  effect(() => { const st = store(); untracked(() => { engine.setStore(st); refreshReadout(); sched.invalidatePlot(); }); cleanup(st.subscribe(() => { if (engine.cursorIndex < 0) readoutDirty = true; sched.invalidatePlot(); })); });
-  effect(() => { const series = props.series, palette = theme().palette; untracked(() => { engine.setSeries(series, palette); hidden.update((n) => n + 1); refreshReadout(); sched.invalidatePlot(); }); });
-  effect(() => {
-    engine.setOptions({
-      unit: props.unit ?? "short", y2: props.y2 ?? {}, yMin: props.yMin ?? null, yMax: props.yMax ?? null,
-      softMin: props.softMin, softMax: props.softMax, window: props.window ?? 0, timeZone: props.timeZone ?? "local",
-      thresholds: props.thresholds ?? [], annotations: props.annotations ?? [], fontSize: props.fontSize ?? 11,
-    });
-    untracked(() => { refreshReadout(); sched.invalidatePlot(); });
+  const applySeries = () => { const series = props.series, palette = theme().palette; untracked(() => engine.setSeries(series, palette)); };
+  const applyOptions = () => engine.setOptions({
+    unit: props.unit ?? "short", y2: props.y2 ?? {}, yMin: props.yMin ?? null, yMax: props.yMax ?? null,
+    softMin: props.softMin, softMax: props.softMax, window: props.window ?? 0, timeZone: props.timeZone ?? "local",
+    thresholds: props.thresholds ?? [], annotations: props.annotations ?? [], fontSize: props.fontSize ?? 11,
   });
+  // The effects below run once an event handler returns (NSH 0.10), so a controller call later in the handler that
+  // changed the props applies them first. Applying them again in the effects changes nothing.
+  const applyProps = () => untracked(() => { engine.setStore(store()); applySeries(); applyOptions(); });
+  effect(() => { const st = store(); untracked(() => { engine.setStore(st); refreshReadout(); sched.invalidatePlot(); }); cleanup(st.subscribe(() => { if (engine.cursorIndex < 0) readoutDirty = true; sched.invalidatePlot(); })); });
+  effect(() => { applySeries(); untracked(() => { hidden.update((n) => n + 1); refreshReadout(); sched.invalidatePlot(); }); });
+  effect(() => { applyOptions(); untracked(() => { refreshReadout(); sched.invalidatePlot(); }); });
   effect(() => {
     const c = props.controller;
     if (!c) return;
     lastFollow = !engine.follow;
-    c._attach(engine, () => { sched.invalidatePlot(); untracked(() => { viewChanged(); hidden.update((n) => n + 1); refreshReadout(); }); }, () => untracked(theme));
+    c._attach(engine, () => { sched.invalidatePlot(); untracked(() => { viewChanged(); hidden.update((n) => n + 1); refreshReadout(); }); }, () => untracked(theme), applyProps);
     cleanup(() => c._detach(engine));
   });
   cleanup(() => { disposed = true; });
