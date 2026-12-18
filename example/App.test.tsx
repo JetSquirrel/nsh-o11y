@@ -43,6 +43,23 @@ test("dragging zooms, Reset zoom goes back, and live pauses", async () => {
   expect(app.texts()).toContain("Resume");
 });
 
+test("a night asleep, or paused, does not stall the live data", async () => {
+  const app = await open("./App.tsx", { width: 1240, height: 860, clock: {} });
+  await app.waitFor("id:traffic-plot");
+  const newest = () => app.accessibility("id:traffic-plot")?.label ?? "";
+  const night = 8 * 3_600_000;
+  // Catching up on every sample of the night ran past the 2 s a call into JS may take, which fails these steps.
+  await app.clock!.fastForward(night);
+  await app.wait(1000);
+  const woken = newest();
+  await app.press("id:live");
+  await app.clock!.fastForward(night);
+  await app.press("id:live");
+  await app.wait(1000);
+  expect(app.texts()).toContain("Pause");
+  expect(newest()).not.toBe(woken);
+});
+
 test("loads two million samples in chunks without stalling", async () => {
   const app = await open("./App.tsx", { width: 1240, height: 860 });
   await app.waitFor("id:size-2000000");

@@ -107,6 +107,7 @@ const SLO = 250;
 function App() {
   // ---- Live service metrics, one sample every 100 ms, the last 5 minutes shown.
   const STEP = 100;
+  const WINDOW = 300_000;
   const traffic = createTimeSeries({ series: 2, maxPoints: 60_000 });
   const latency = createTimeSeries({ series: 3, maxPoints: 60_000 });
   const cpu = createTimeSeries({ series: 4, maxPoints: 60_000 });
@@ -115,7 +116,7 @@ function App() {
   const incident: [number, number] = [start - 120_000, start - 95_000];
   const metrics = serviceMetrics(7, [incident]);
   const annotations = signal<Annotation[]>([]);
-  let t = start - 300_000;
+  let t = start - WINDOW;
   let last = metrics.next(t);
   // Each request's latency, for the heatmap: 1 s columns, 5 ms to 5 s in 48 log-spaced buckets.
   const latencyHeat = new HeatmapStore({ step: 1000, min: 5, max: 5000, buckets: 48, maxColumns: 600 });
@@ -140,7 +141,7 @@ function App() {
     }
   };
   {
-    const history = logSource.next(start - 300_000, start);
+    const history = logSource.next(start - WINDOW, start);
     logs.append(history);
     exemplarsFrom(history);
   }
@@ -156,6 +157,10 @@ function App() {
   const timer = setInterval(() => {
     if (!live()) return;
     const at = Date.now();
+    // After a sleep or a long pause, catch up on the window shown only: the samples of hours, made in one call,
+    // run into NSH's limit of 2 s per call into JS.
+    t = Math.max(t, at - WINDOW);
+    logT = Math.max(logT, at - WINDOW);
     for (; t < at; t += STEP) push(t);
     if (++ticks % 5 === 0) {
       now.set(last);
@@ -277,7 +282,7 @@ function App() {
         testID="logs"
         title="Logs"
         data={logs}
-        window={300_000}
+        window={WINDOW}
         onTraceClick={(id) => openTrace(id)}
         style={{ flex: 1 }}
       />
@@ -590,7 +595,7 @@ function App() {
             unit="reqps"
             softMin={0}
             y2={{ softMin: 0 }}
-            window={300_000}
+            window={WINDOW}
             annotations={annotations()}
             sync={sync}
             style={{ flex: 1 }}
@@ -609,7 +614,7 @@ function App() {
               testID="heatmap"
               data={latencyHeat}
               unit="ms"
-              window={300_000}
+              window={WINDOW}
               sync={sync}
               onExemplarClick={(ex) => openTrace(ex.id)}
               style={{ flex: 1 }}
@@ -621,7 +626,7 @@ function App() {
               series={[{ label: "p50", width: 1.25 }, { label: "p95", width: 1.25 }, { label: "p99", width: 1.25 }]}
               unit="ms"
               softMin={0}
-              window={300_000}
+              window={WINDOW}
               thresholds={[{ value: SLO, label: `SLO ${SLO} ms`, color: "#e34948" }]}
               annotations={annotations()}
               sync={sync}
@@ -640,7 +645,7 @@ function App() {
             unit="percent"
             yMin={0}
             yMax={100}
-            window={300_000}
+            window={WINDOW}
             sync={sync}
             style={{ flex: 1 }}
           />
