@@ -36,3 +36,17 @@ test("newest first, at the top: new lines show at the top", async () => {
   await app.wait(200);
   expect(topLine(app)).toBe(319);
 });
+
+test("a store that shrinks shows the lines it has left", async () => {
+  const app = await open("./TailLog.tsx", { platform: "macos", width: 800, height: 600 });
+  await app.waitFor("text:line-299");
+  await app.press("id:fewer");
+  await app.waitFor("text:line-301");
+  expect(app.texts().filter((t) => /^line-\d+$/.test(t))).toEqual(["line-301", "line-300"]);
+  expect(app.texts()).toContain("2 of 2 lines");
+  await app.press("id:clear");
+  await app.waitFor("text:No lines match");
+  expect(app.texts()).toContain("0 of 0 lines");
+  await app.press("id:more");
+  await app.waitFor("text:line-321");
+});
