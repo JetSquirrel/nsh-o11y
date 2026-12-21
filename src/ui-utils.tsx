@@ -80,9 +80,14 @@ export function createInputMode() {
     },
   };
 }
-export function wheelDelta(e: WheelEvent) {
-  const lines = e.deltaMode === "lines", m = e.modifiers;
-  return { dx: lines ? e.delta.x * 40 : e.delta.x, dy: lines ? e.delta.y * 40 : e.delta.y, rawY: e.delta.y, lines, ctrl: !!(m.control || m.platform), shift: !!m.shift };
+/**
+ * A wheel's delta in points. A `"lines"` delta is in the platform's lines, which differ (about one a notch on
+ * macOS and Linux, a third of one on Windows), so it scrolls `lineHeight` points a line: the view's row, as NSH's
+ * own DataTable does (`delta.points(row_height)`). `rawY` keeps the platform's unit for zoom steps.
+ */
+export function wheelDelta(e: WheelEvent, lineHeight: number) {
+  const lines = e.deltaMode === "lines", m = e.modifiers, k = lines ? lineHeight : 1;
+  return { dx: e.delta.x * k, dy: e.delta.y * k, rawY: e.delta.y, lines, ctrl: !!(m.control || m.platform), shift: !!m.shift };
 }
 
 export function useChartSync(

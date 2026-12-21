@@ -64,7 +64,7 @@ export function TraceComparison(props: TraceComparisonProps) {
       <DualCanvas
         style={{ flex: 1, minHeight: 80 }} plotTestID={tid(props.testID, "plot")} scheduler={sched} theme={theme}
         accessibilityLabel={label()} focusable captureKeys={KEYS} onKeyDown={onKeyDown} gesture={drag}
-        onWheel={(ev: WheelEvent) => { e.scrollBy(wheelDelta(ev).dy); e.hover = e.rowAt(ev.position.y); sched.invalidatePlot(); }}
+        onWheel={(ev: WheelEvent) => { e.scrollBy(wheelDelta(ev, e.rowHeight).dy); e.hover = e.rowAt(ev.position.y); sched.invalidatePlot(); }}
         onMouseMove={(ev: MouseEvent) => { e.pointer = { x: ev.position.x, y: ev.position.y }; e.hover = e.rowAt(ev.position.y); sched.invalidateOverlay(); }}
         onMouseLeave={() => { e.hover = -1; sched.invalidateOverlay(); }}
         drawPlot={(c, size, t) => untracked(() => { setupCtx(c, t, e); e.setSize(size.width, size.height); renderComparison(c, e, t, PATH); })}

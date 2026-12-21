@@ -105,7 +105,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     onCancel() { engine.selection = null; sched.invalidateOverlay(); },
   });
   const onWheel = (e: WheelEvent) => {
-    const w = wheelDelta(e), x = e.position.x;
+    const w = wheelDelta(e, Math.round(theme().fontSize * 1.5)), x = e.position.x;
     if (w.lines) { if (w.shift) engine.panBy(-w.dy); else engine.zoomAt(Math.exp(-Math.max(-3, Math.min(3, w.rawY)) * 0.15), x); }
     else if (w.ctrl) engine.zoomAt(Math.exp(-w.rawY * 0.01), x);
     else if (w.shift || Math.abs(w.dx) > Math.abs(w.dy)) engine.panBy(-(Math.abs(w.dx) > Math.abs(w.dy) ? w.dx : w.dy));

@@ -88,7 +88,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
     onCancel() { e.selection = null; e.miniSelection = null; sched.invalidateOverlay(); },
   });
   const onWheel = (ev: WheelEvent) => {
-    const w = wheelDelta(ev);
+    const w = wheelDelta(ev, e.options.rowHeight);
     if (w.ctrl) e.zoomAt(Math.exp(-(w.lines ? w.rawY * 0.15 : w.rawY * 0.01)), ev.position.x);
     else if (w.shift) e.panBy(-(w.dx || w.dy));
     else if (Math.abs(w.dx) > Math.abs(w.dy)) e.panBy(-w.dx);

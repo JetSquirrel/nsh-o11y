@@ -51,7 +51,7 @@ import {
   renderComparisonOverlay,
 } from "../src/tracediff";
 import { TraceModel, type Span } from "../src/traces";
-import { createDoubleTap, createInputMode } from "../src/ui-utils";
+import { createDoubleTap, createInputMode, wheelDelta } from "../src/ui-utils";
 import {
   ERROR_COLOR,
   WaterfallEngine,
@@ -2066,6 +2066,14 @@ describe("servicegraph bug properties", () => {
 // ============================================================================
 
 describe("ui-utils bug properties", () => {
+  test("wheelDelta scrolls a line by the view's line height, and passes points through", () => {
+    const ev = (deltaMode: "points" | "lines", x: number, y: number) =>
+      ({ deltaMode, delta: { x, y }, modifiers: {}, position: { x: 0, y: 0 } }) as unknown as Parameters<typeof wheelDelta>[0];
+    const lines = wheelDelta(ev("lines", 1, -3), 22);
+    expect([lines.dx, lines.dy, lines.rawY, lines.lines]).toEqual([22, -66, -3, true]);
+    const points = wheelDelta(ev("points", 5, 12.5), 22);
+    expect([points.dx, points.dy, points.rawY, points.lines]).toEqual([5, 12.5, 12.5, false]);
+  });
   test("[3921d97] createDoubleTap enforces spatial distance bound and resets after triggering", () => {
     forAll(
       {

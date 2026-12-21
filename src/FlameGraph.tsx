@@ -81,7 +81,7 @@ export function FlameGraph(props: FlameGraphProps) {
         style={{ flex: 1, minHeight: 60 }} plotTestID={tid(props.testID, "plot")} scheduler={sched} theme={theme}
         accessibilityLabel={label()} accessibilityHint="Arrow keys move between frames, Enter zooms to one, Escape zooms out, Backspace goes up a level"
         focusable captureKeys={KEYS} onKeyDown={onKeyDown} gesture={drag}
-        onWheel={(ev: WheelEvent) => { e.scrollBy(wheelDelta(ev).dy); e.hover = e.frameAt(ev.position.x, ev.position.y); sched.invalidatePlot(); }}
+        onWheel={(ev: WheelEvent) => { e.scrollBy(wheelDelta(ev, e.rowHeight).dy); e.hover = e.frameAt(ev.position.x, ev.position.y); sched.invalidatePlot(); }}
         onMouseMove={(ev: MouseEvent) => { if (!drag.active()) { e.pointer = { x: ev.position.x, y: ev.position.y }; e.hover = e.frameAt(ev.position.x, ev.position.y); sched.invalidateOverlay(); } }}
         onMouseLeave={() => { e.hover = null; sched.invalidateOverlay(); }}
         drawPlot={(c, size, t) => untracked(() => { c.font = fontOf(t); e.dark = isDark(t); e.setSize(size.width, size.height); e.layout(); renderFlame(c, e, t, PATH); })}
