@@ -51,7 +51,7 @@ import {
   renderComparisonOverlay,
 } from "../src/tracediff";
 import { TraceModel, type Span } from "../src/traces";
-import { createDoubleTap, createInputMode, wheelDelta } from "../src/ui-utils";
+import { createDoubleTap, isTouch, wheelDelta } from "../src/ui-utils";
 import {
   ERROR_COLOR,
   WaterfallEngine,
@@ -2109,38 +2109,15 @@ describe("ui-utils bug properties", () => {
     );
   });
 
-  test("[3921d97] createInputMode stays sticky in mouse mode after hover and switches on multi-touch/modifiers", () => {
-    forAll(
-      { seed: 802, trials: 100 },
-      (r) =>
-        Array.from({ length: r.int(3, 15) }, () =>
-          r.pick(["mouse", "query", "singleTouch", "multiTouch", "shiftGesture"] as const),
-        ),
-      (ops) => {
-        const mode = createInputMode();
-        let expectedTouch = true;
-        expect(mode.isTouch()).toBe(true);
-        for (const op of ops) {
-          if (op === "mouse") {
-            mode.onMouse();
-            expectedTouch = false;
-          } else if (op === "query") {
-            expect(mode.isTouch()).toBe(expectedTouch);
-          } else if (op === "singleTouch") {
-            const ev = { touches: [{ pageX: 0, pageY: 0 }], modifiers: {} } as never;
-            expect(mode.isTouch(ev)).toBe(expectedTouch);
-          } else if (op === "multiTouch") {
-            const ev = { touches: [{ pageX: 0, pageY: 0 }, { pageX: 10, pageY: 0 }], modifiers: {} } as never;
-            expectedTouch = true;
-            expect(mode.isTouch(ev)).toBe(true);
-          } else {
-            const ev = { touches: [{ pageX: 0, pageY: 0 }], modifiers: { shift: true } } as never;
-            expectedTouch = false;
-            expect(mode.isTouch(ev)).toBe(false);
-          }
-        }
-      },
-    );
+  test("[3921d97] isTouch reads the pointer: a still mouse is a mouse, two fingers or a finger are touch, a modifier means a mouse", () => {
+    const ev = (pointerType: string, fingers: number, modifiers: Record<string, boolean> = {}) =>
+      ({ pointerType, touches: Array.from({ length: fingers }, (_, i) => ({ pageX: i * 10, pageY: 0 })), modifiers }) as never;
+    expect(isTouch(ev("mouse", 1))).toBe(false);
+    expect(isTouch(ev("pen", 1))).toBe(false);
+    expect(isTouch(ev("touch", 1))).toBe(true);
+    expect(isTouch(ev("touch", 2))).toBe(true);
+    expect(isTouch(ev("touch", 1, { shift: true }))).toBe(false);
+    expect(isTouch(ev("mouse", 2, { shift: true }))).toBe(true);
   });
 });
 

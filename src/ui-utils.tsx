@@ -67,18 +67,11 @@ export function createDoubleTap(ms = DOUBLE_CLICK_MS, maxDist = 8) {
     reset() { prev = null; },
   };
 }
-export function createInputMode() {
-  let hasMouse = false;
-  return {
-    onMouse() { hasMouse = true; },
-    isTouch(ev?: GestureResponderEvent) {
-      if (ev) {
-        if (ev.touches.length >= 2) { hasMouse = false; return true; }
-        const m = ev.modifiers; if (m && (m.shift || m.control || m.alt || m.platform)) { hasMouse = true; return false; }
-      }
-      return !hasMouse;
-    },
-  };
+/** A touchscreen gesture: a finger, or two at once. A mouse or a pen is not, nor is a gesture with a modifier key held. */
+export function isTouch(ev: GestureResponderEvent) {
+  if (ev.touches.length >= 2) return true;
+  const m = ev.modifiers; if (m && (m.shift || m.control || m.alt || m.platform)) return false;
+  return ev.pointerType === "touch";
 }
 /**
  * A wheel's delta in points. A `"lines"` delta is in the platform's lines, which differ (about one a notch on

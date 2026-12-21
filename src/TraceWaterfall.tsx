@@ -4,7 +4,7 @@ import type { Ctx2D } from "./render";
 import { formatValue } from "./scale";
 import { TraceModel, type Span, type WaterfallRow } from "./traces";
 import type { ChartTheme, CommonChartProps } from "./types";
-import { DualCanvas, PATH, createDoubleTap, createInputMode, setupCtx, tid, toggleSet, useDragGesture, useFrameScheduler, useTheme, wheelDelta } from "./ui-utils";
+import { DualCanvas, PATH, createDoubleTap, isTouch, setupCtx, tid, toggleSet, useDragGesture, useFrameScheduler, useTheme, wheelDelta } from "./ui-utils";
 import { WaterfallEngine, renderWaterfall, renderWaterfallOverlay } from "./waterfall";
 
 export interface TraceWaterfallProps extends CommonChartProps<ViewStyle> {
@@ -15,7 +15,7 @@ export interface TraceWaterfallProps extends CommonChartProps<ViewStyle> {
 const KEYS = ["up", "down", "left", "right", "0", "escape", "enter", "space"] as const;
 
 export function TraceWaterfall(props: TraceWaterfallProps) {
-  const e = new WaterfallEngine(), sched = useFrameScheduler(), theme = useTheme(props), doubleTap = createDoubleTap(), inputMode = createInputMode();
+  const e = new WaterfallEngine(), sched = useFrameScheduler(), theme = useTheme(props), doubleTap = createDoubleTap();
   const collapsed = signal<ReadonlySet<string>>(new Set(props.collapsed ?? [])), localSelectedId = signal<string | null>(null);
   const activeSelectedId = () => (props.selected !== undefined ? props.selected : localSelectedId());
   let revealPending = false, hasModel = false, lastPalette: readonly string[] | undefined;
@@ -61,7 +61,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
       if (g.mode === "pending" && (Math.abs(x - g.startX) > 4 || Math.abs(y - g.startY) > 4)) {
         g.moved = true;
         if (e.inMinimap(g.startX, g.startY)) g.mode = "mini";
-        else if (inputMode.isTouch(ev)) g.mode = Math.abs(y - g.startY) > Math.abs(x - g.startX) ? "scroll" : "pan";
+        else if (isTouch(ev)) g.mode = Math.abs(y - g.startY) > Math.abs(x - g.startX) ? "scroll" : "pan";
         else if (!e.inTimeline(g.startX, g.startY)) g.mode = "scroll";
         else g.mode = ev.modifiers?.shift ? "pan" : "select";
       }
@@ -117,7 +117,7 @@ export function TraceWaterfall(props: TraceWaterfallProps) {
       scheduler={sched} theme={theme} role="tree" accessibilityLabel={label()}
       accessibilityHint="Up and down select a span, left and right fold, 0 zooms out"
       focusable captureKeys={KEYS} onKeyDown={onKeyDown} gesture={drag} onWheel={onWheel}
-      onMouseMove={(ev: MouseEvent) => { inputMode.onMouse(); if (!drag.active()) { const prev = e.hover; e.pointer = { x: ev.position.x, y: ev.position.y }; e.hover = e.rowAt(ev.position.y); if (e.hover >= 0 || prev >= 0) sched.invalidateOverlay(); } }}
+      onMouseMove={(ev: MouseEvent) => { if (!drag.active()) { const prev = e.hover; e.pointer = { x: ev.position.x, y: ev.position.y }; e.hover = e.rowAt(ev.position.y); if (e.hover >= 0 || prev >= 0) sched.invalidateOverlay(); } }}
       onMouseLeave={() => { if (!drag.active() && e.hover >= 0) { e.hover = -1; sched.invalidateOverlay(); } }}
       drawPlot={(c, size, t) => untracked(() => { prepare(c, size.width, size.height, t); renderWaterfall(c, e, t, PATH); })}
       drawOverlay={(c, size, t) => { prepare(c, size.width, size.height, t); renderWaterfallOverlay(c, e, t); }}
