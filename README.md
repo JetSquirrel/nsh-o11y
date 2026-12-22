@@ -23,7 +23,7 @@ draws on NSH's native `<Canvas>`, so it runs on every NSH platform, and ships as
 - **Live data**: `append` one sample or a batch; `maxPoints` keeps a window, dropping old samples in
   batches that shift the pyramid instead of rebuilding it; `window` shows the last N ms and follows.
 - **Interaction**: drag to zoom to a range (Shift-drag or `dragMode="pan"` pans), wheel / pinch zooms,
-  sideways swipe or Shift+wheel pans, double-click resets; fingers pan and pinch; arrow keys step the cursor,
+  sideways swipe or Shift+wheel pans, double-click resets; fingers pan and pinch, a pen drags as a mouse does; arrow keys step the cursor,
   `+`/`-` zoom, Backspace goes back a zoom, `0` resets.
 - **For O11y**: units (`short`, `bytes`, `ms`, `percent`, `reqps`…), time axes on calendar-friendly
   steps in local time or UTC, thresholds (SLOs), annotations (deploys, incidents), gaps for missing data,
@@ -165,7 +165,8 @@ logs.append({ time: Date.now(), level: "error", message: "charge failed", servic
 
 The view has level toggles with counts, a search box (message, service and attributes, case-insensitive), a
 stacked histogram of volume per level, and the lines newest first in a virtualized `List`. Drag across the histogram
-or tap a bar to narrow the list to that time; double-tap to show everything again. Press a line to see its
+or tap a bar to narrow the list to that time; double-tap to show everything again. Scrolled down, the lines you are
+reading stay in place as new ones arrive. Press a line to see its
 attributes and its trace link. Lines may arrive a little out of order, and the oldest are dropped past `maxEntries`.
 Props: `data` (a `LogStore` or `LogEntry[]`), `levels`, `search`, `toolbar`, `histogram`, `histogramHeight`,
 `order` (`"newest"` / `"oldest"`), `window`, `timeZone`, `levelColors`, `onSelect`, `onTraceClick`,
@@ -307,8 +308,7 @@ src/
   ServiceMap.tsx      the service map component
   profile.ts          call trees from folded stacks, stacks or trees; top functions; search
   flame.ts            the flame graph's engine and renderer
-  FlameGraph.tsx      the flame graph component
-  SandwichView.tsx    a function between its callers and callees
+  FlameGraph.tsx      the flame graph component, and SandwichView: a function between its callers and callees
   distribution.ts     HeatmapStore: observations bucketed over time and value, quantiles; its engine and renderer
   Heatmap.tsx         the heatmap component
 native/src/
