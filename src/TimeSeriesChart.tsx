@@ -6,7 +6,7 @@ import { renderOverlay, renderPlot, type Ctx2D } from "./render";
 import { formatTimeFull, type TimeZone, type Unit } from "./scale";
 import { TimeSeries, type SeriesStore } from "./store";
 import type { Annotation, AxisOptions, ChartTheme, CommonChartProps, CursorInfo, SeriesOptions, Threshold } from "./types";
-import { ChartTitle, DualCanvas, PATH, createDoubleTap, createInputMode, setupCtx, tid, useChartSync, useDragGesture, useFrameScheduler, useTheme, wheelDelta, type DragState } from "./ui-utils";
+import { ChartTitle, DualCanvas, PATH, createDoubleTap, isTouch, setupCtx, tid, useChartSync, useDragGesture, useFrameScheduler, useTheme, wheelDelta, type DragState } from "./ui-utils";
 
 export interface ArrayData { x: ArrayLike<number>; ys: ArrayLike<number>[]; }
 export interface TimeSeriesChartProps extends CommonChartProps<ViewStyle> {
@@ -21,7 +21,7 @@ const KEYS = ["left", "right", "shift+left", "shift+right", "plus", "shift+plus"
 const isStore = (d: SeriesStore | ArrayData): d is SeriesStore => typeof (d as SeriesStore).trace === "function";
 
 export function TimeSeriesChart(props: TimeSeriesChartProps) {
-  const engine = new ChartEngine(), theme = useTheme(props), inputMode = createInputMode(), doubleTap = createDoubleTap();
+  const engine = new ChartEngine(), theme = useTheme(props), doubleTap = createDoubleTap();
   const readout = signal<CursorInfo | null>(null, { equals: () => false }), hidden = signal(0);
   let lastRange = "", lastFollow = true, disposed = false, reportPending = false, readoutDirty = false;
   let readoutSteps: [number, number] = [NaN, NaN], readoutStore: SeriesStore | null = null, readoutVersion = -1;
@@ -94,7 +94,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
       }
       if (g.mode === "pending" && Math.abs(x - g.startX) > 4) {
         g.moved = true;
-        g.mode = inputMode.isTouch(e) || (props.dragMode ?? "zoom") === "pan" || !!e.modifiers?.shift ? "pan" : "select";
+        g.mode = isTouch(e) || (props.dragMode ?? "zoom") === "pan" || !!e.modifiers?.shift ? "pan" : "select";
         if (g.mode === "select") engine.beginSelection(g.startX);
       }
       if (g.mode === "select") { engine.moveSelection(x); setCursor(x); sched.invalidateOverlay(); }
@@ -105,7 +105,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
     onCancel() { engine.selection = null; sched.invalidateOverlay(); },
   });
   const onWheel = (e: WheelEvent) => {
-    const w = wheelDelta(e), x = e.position.x;
+    const w = wheelDelta(e, Math.round(theme().fontSize * 1.5)), x = e.position.x;
     if (w.lines) { if (w.shift) engine.panBy(-w.dy); else engine.zoomAt(Math.exp(-Math.max(-3, Math.min(3, w.rawY)) * 0.15), x); }
     else if (w.ctrl) engine.zoomAt(Math.exp(-w.rawY * 0.01), x);
     else if (w.shift || Math.abs(w.dx) > Math.abs(w.dy)) engine.panBy(-(Math.abs(w.dx) > Math.abs(w.dy) ? w.dx : w.dy));
@@ -134,7 +134,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps) {
         accessibilityLabel={label()} accessibilityHint="Arrow keys move the cursor, plus and minus zoom, Backspace goes back, 0 resets"
         focusable captureKeys={KEYS} onKeyDown={onKeyDown} gesture={drag} onWheel={onWheel}
         onPinch={(e: PinchEvent) => { engine.zoomAt(1 + e.delta, e.position.x); if (engine.cursorPx !== null) setCursor(engine.cursorPx); sched.invalidatePlot(); viewChanged(); }}
-        onMouseMove={(e: MouseEvent) => { inputMode.onMouse(); if (!drag.active()) setCursor(engine.inPlot(e.position.x, e.position.y) ? e.position.x : null); }}
+        onMouseMove={(e: MouseEvent) => { if (!drag.active()) setCursor(engine.inPlot(e.position.x, e.position.y) ? e.position.x : null); }}
         onMouseLeave={() => { if (!drag.active()) setCursor(null); }}
         drawPlot={(c, size, t) => {
           const cursorBefore = engine.cursorIndex;

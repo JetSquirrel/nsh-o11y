@@ -5,7 +5,7 @@ import { formatValue } from "./scale";
 import { ServiceMapEngine, renderServiceMap, renderServiceMapOverlay, serviceGraph, type ServiceGraph } from "./servicegraph";
 import type { Span, TraceModel } from "./traces";
 import type { ChartTheme, CommonChartProps } from "./types";
-import { DualCanvas, PATH, createInputMode, setupCtx, tid, useDragGesture, useFrameScheduler, useTheme } from "./ui-utils";
+import { DualCanvas, PATH, isTouch, setupCtx, tid, useDragGesture, useFrameScheduler, useTheme } from "./ui-utils";
 
 export interface ServiceMapProps extends CommonChartProps<ViewStyle> {
   traces: Iterable<readonly Span[] | TraceModel> | ServiceGraph; selected?: string | null;
@@ -17,7 +17,7 @@ const DIRS: Record<string, "right" | "left" | "up" | "down" | "first" | "last"> 
 const isGraph = (t: ServiceMapProps["traces"]): t is ServiceGraph => Array.isArray((t as ServiceGraph).nodes) && Array.isArray((t as ServiceGraph).edges);
 
 export function ServiceMap(props: ServiceMapProps) {
-  const e = new ServiceMapEngine(), sched = useFrameScheduler(), theme = useTheme(props), inputMode = createInputMode(), selected = signal<string | null>(null);
+  const e = new ServiceMapEngine(), sched = useFrameScheduler(), theme = useTheme(props), selected = signal<string | null>(null);
   const graph = computed<ServiceGraph>(() => { const t = props.traces; return isGraph(t) ? t : untracked(() => serviceGraph(t)); });
   const select = (service: string | null, notify = true) => {
     const i = service ? e.indexOf(service) : -1, next = i >= 0 ? service : null, changed = next !== untracked(selected);
@@ -32,13 +32,12 @@ export function ServiceMap(props: ServiceMapProps) {
   const drag = useDragGesture({
     onTap(_g, x, y, ev) {
       const i = e.nodeAt(x, y);
-      e.pinned = inputMode.isTouch(ev);
+      e.pinned = isTouch(ev);
       if (i < 0) { e.pinned = false; select(null); } else { const s = e.graph.nodes[i].service; select(s === untracked(selected) && !e.pinned ? null : s); }
       sched.invalidateOverlay();
     },
   });
   const onMouseMove = (ev: MouseEvent) => {
-    inputMode.onMouse();
     const { x, y } = ev.position;
     e.pointer = { x, y }; e.pinned = false;
     const n = e.nodeAt(x, y), edge = n < 0 ? e.edgeAt(x, y) : -1, lit = n !== e.hoverNode || edge !== e.hoverEdge;

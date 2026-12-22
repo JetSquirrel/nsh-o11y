@@ -273,7 +273,7 @@ mount(App);</pre>
           <tr><td><code>annotations</code></td><td class="d"></td><td><code>{ time, end?, label?, color? }[]</code>: moments (deploys), or spans of time with <code>end</code> (incidents).</td></tr>
           <tr><td><code>timeZone</code></td><td class="d">"local"</td><td>Or <code>"utc"</code>.</td></tr>
           <tr><td><code>legend</code></td><td class="d">true</td><td>A legend with each series' value at the cursor (or the newest). Pressing a series toggles it.</td></tr>
-          <tr><td><code>dragMode</code></td><td class="d">"zoom"</td><td>What a mouse drag does: <code>"zoom"</code> (a box) or <code>"pan"</code>. Shift-drag pans either way, and touch always pans.</td></tr>
+          <tr><td><code>dragMode</code></td><td class="d">"zoom"</td><td>What a mouse drag does: <code>"zoom"</code> (a box) or <code>"pan"</code>. A pen drags as a mouse does. Shift-drag pans either way, and touch always pans.</td></tr>
           <tr><td><code>sync</code></td><td class="d"></td><td>A <a href="#sync"><code>ChartSync</code></a> for a shared crosshair and zoom.</td></tr>
           <tr><td><code>controller</code></td><td class="d"></td><td>A <a href="#sync"><code>ChartController</code></a> to zoom, reset and export from code.</td></tr>
           <tr><td><code>colors</code>, <code>fontFamily</code>, <code>fontSize</code></td><td class="d">theme, "system-ui", 11</td><td>See <a href="#theming">Colors and fonts</a>.</td></tr>
@@ -414,7 +414,7 @@ const logs = new LogStore({ maxEntries: 50_000 });
 logs.append({ time: Date.now(), level: "error", message: "charge failed", service: "payment", traceId });
 
 &lt;LogView data={logs} window={5 * 60_000} onTraceClick={(id) =&gt; openTrace(id)} style={{ flex: 1 }} /&gt;</pre>
-      <p>Drag across the histogram or tap a bar to narrow the list to that time, and double-tap to show everything again. Press a line to see its attributes and its trace link. The search matches the message, service and attributes, ignoring case. Lines can arrive slightly out of order, and the oldest are dropped past <code>maxEntries</code>. Live frames don't rescan the lines: level counts and histogram buckets are kept as running totals.</p>
+      <p>Drag across the histogram or tap a bar to narrow the list to that time, and double-tap to show everything again. Scrolled down, the lines you are reading stay in place as new ones arrive. Press a line to see its attributes and its trace link. The search matches the message, service and attributes, ignoring case. Lines can arrive slightly out of order, and the oldest are dropped past <code>maxEntries</code>. Live frames don't rescan the lines: level counts and histogram buckets are kept as running totals.</p>
       <h3><code>LogEntry</code></h3>
 <pre data-lang="ts">interface LogEntry {
   time: number;                                   // ms
@@ -465,7 +465,7 @@ const spans: Span[] = [
   { spanId: "b", parentId: "a", name: "PaymentService.Charge", service: "payment", start: 31, duration: 41, status: "error" },
 ];
 &lt;TraceWaterfall spans={spans} onSelect={(span) =&gt; showDetails(span)} style={{ flex: 1 }} /&gt;</pre>
-      <p>Each span gets a row, indented under its parent, with a bar colored by service. Error spans have a red edge, the critical path is underlined, and span events show as diamonds (red for exceptions). Above the time axis, an overview shows the whole trace with the visible range outlined. Only the rows in view are drawn, so a 50,000-span trace scrolls in about 3 ms a frame.</p>
+      <p>Each span gets a row, indented under its parent, with a bar colored by service. Error spans have a red edge, bars off the critical path are faded, and span events show as diamonds (red for exceptions). Above the time axis, an overview shows the whole trace with the visible range outlined. Only the rows in view are drawn, so a 50,000-span trace scrolls in about 3 ms a frame.</p>
       <h3><code>Span</code></h3>
 <pre data-lang="ts">interface Span {
   spanId: string;
@@ -488,7 +488,7 @@ const spans: Span[] = [
           <tr><td><code>rowHeight</code></td><td class="d">22</td><td>Row height in points.</td></tr>
           <tr><td><code>labelWidth</code></td><td class="d">280</td><td>The name column's width (at most 45% of the view).</td></tr>
           <tr><td><code>minimap</code></td><td class="d">true</td><td>The trace overview above the time axis.</td></tr>
-          <tr><td><code>criticalPath</code></td><td class="d">true</td><td>Underline the critical path.</td></tr>
+          <tr><td><code>criticalPath</code></td><td class="d">true</td><td>Fade the bars off the critical path.</td></tr>
           <tr><td><code>collapsed</code></td><td class="d"></td><td>Span ids folded at first.</td></tr>
           <tr><td><code>selected</code></td><td class="d"></td><td>The selected span id (controlled). Its row scrolls into view.</td></tr>
           <tr><td><code>colors</code>, <code>fontFamily</code>, <code>fontSize</code></td><td class="d"></td><td>See <a href="#theming">Colors and fonts</a>.</td></tr>

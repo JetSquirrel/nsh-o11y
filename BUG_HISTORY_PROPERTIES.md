@@ -80,7 +80,7 @@ Complete archaeology of **every bug ever fixed** in the git history of `nsh-o11y
 | # | Area / File | Bug Fixed | Generalized Property Invariant | Property Test & File |
 |---|---|---|---|---|
 | 45 | `src/ui-utils.ts` | Double-tap checked time only, resetting zoom when tapping two distinct targets quickly | `createDoubleTap` triggers iff within `ms` AND Euclidean distance `<= maxDist`, then resets | `[3921d97] createDoubleTap enforces spatial distance bound and resets after triggering` (`example/bug-properties.test.ts`) |
-| 46 | `src/ui-utils.ts` | 1.5 s wall-clock mouse timeout misclassified stationary desktop mouse as touch | `createInputMode` stays sticky in mouse mode after `onMouse()`, flips on multi-touch, treats modifier keys as mouse | `[3921d97] createInputMode stays sticky in mouse mode after hover and switches on multi-touch/modifiers` (`example/bug-properties.test.ts`) |
+| 46 | `src/ui-utils.ts` | 1.5 s wall-clock mouse timeout misclassified stationary desktop mouse as touch | `isTouch` reads the event's `pointerType` instead of guessing from mouse moves: a still mouse is a mouse, two fingers are touch, modifier keys mean a mouse | `[3921d97] isTouch reads the pointer: …` (`example/bug-properties.test.ts`) |
 
 ### Native Rust Crate (`native/src/lib.rs`, `native/src/lod.rs`)
 
