@@ -35,13 +35,13 @@ draws on NSH's native `<Canvas>`, so it runs on every NSH platform, and ships as
 
 ## Use
 
-Add it to an NSH app (0.10 or a later 0.10 release) from crates.io:
+Add it to an NSH app (0.11 or a later 0.11 release) from crates.io:
 
 ```sh
 nsh add nsh-o11y
 ```
 
-For NSH 0.9, install `nsh add nsh-o11y@0.3.0`; for NSH 0.8, `nsh add nsh-o11y@0.2.1`; for NSH 0.7, `nsh add nsh-o11y@0.1.0`. To work from a checkout, run `nsh add --path ../nsh-o11y` from an app next to it.
+For NSH 0.10, install `nsh add nsh-o11y@0.4.1`; for NSH 0.9, `nsh add nsh-o11y@0.3.0`; for NSH 0.8, `nsh add nsh-o11y@0.2.1`; for NSH 0.7, `nsh add nsh-o11y@0.1.0`. To work from a checkout, run `nsh add --path ../nsh-o11y` from an app next to it.
 
 ```tsx
 import { mount, View } from "nsh";
